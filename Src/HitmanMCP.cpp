@@ -22,7 +22,7 @@
 #include <ctime>
 
 namespace {
-    constexpr const char* c_ModVersion = "0.3.0";
+    constexpr const char* c_ModVersion = "0.3.1";
     constexpr int64_t c_DefaultPort = 8765;
     constexpr auto c_ToolCallTimeout = std::chrono::milliseconds(10000);
 
@@ -400,13 +400,6 @@ void HitmanMCP::OnDrawMenu() {
     if (ImGui::Button("MCP SERVER")) {
         m_ShowMcpWindow = !m_ShowMcpWindow;
     }
-    ImGui::SameLine();
-    if (ImGui::Button("MCP REQUESTS")) {
-        m_ShowRequestWindow = !m_ShowRequestWindow;
-        if (m_ShowRequestWindow) {
-            m_RequestWindowPause = false;
-        }
-    }
 }
 
 void HitmanMCP::DrawRequestWindow() {
@@ -492,9 +485,10 @@ void HitmanMCP::DrawRequestWindow() {
 
         ImGui::Separator();
 
-        // ---- Request list ------------------------------------------------------
-        const float s_DetailsHeight = 168.0f;
-        ImGui::BeginChild("##mcp_request_list", ImVec2(0.0f, -s_DetailsHeight), ImGuiChildFlags_Borders, ImGuiWindowFlags_HorizontalScrollbar);
+        // ---- Request list (fills the whole window) -----------------------------
+        // Clicking a row toggles an inline detail block under that row (arguments, result,
+        // client, content blocks) so no space is reserved when nothing is selected.
+        ImGui::BeginChild("##mcp_request_list", ImVec2(0.0f, 0.0f), ImGuiChildFlags_Borders, ImGuiWindowFlags_HorizontalScrollbar);
         if (s_Rows.empty()) {
             ImGui::TextDisabled(
                 m_FrozenActivities.empty()
@@ -503,7 +497,6 @@ void HitmanMCP::DrawRequestWindow() {
                 m_Host.c_str(), static_cast<unsigned>(m_Port)
             );
         }
-        const McpActivityEntry* s_Selected = nullptr;
         for (const McpActivityEntry* s_Entry : s_Rows) {
             const std::string s_Time = FormatLocalTime(s_Entry->WallTimeMs, false);
             std::string s_Label;
@@ -517,10 +510,12 @@ void HitmanMCP::DrawRequestWindow() {
                 s_Label = s_Entry->HttpMethod + " " + s_Entry->Path;
             }
 
+            const bool s_IsSelected = m_SelectedRequestValid && m_SelectedRequestId == s_Entry->Id;
+            const char* s_Chevron = s_IsSelected ? "v " : "> ";
             char s_Row[1024]{};
             std::snprintf(
-                s_Row, sizeof(s_Row), "%s  %-3s  %-4s  %-18s %7.1f ms  [%d]  %s%s",
-                s_Time.c_str(),
+                s_Row, sizeof(s_Row), "%s%-3s %-4s %-18s %7.1f ms [%d]  %s%s",
+                s_Chevron,
                 s_Entry->IsError ? "ERR" : "OK",
                 s_Entry->HttpMethod.c_str(),
                 s_Label.c_str(),
@@ -530,58 +525,50 @@ void HitmanMCP::DrawRequestWindow() {
                 s_Entry->Result.empty() ? "" : ("  =>  " + s_Entry->Result).c_str()
             );
 
-            const bool s_IsSelected = m_SelectedRequestValid && m_SelectedRequestId == s_Entry->Id;
             const ImVec4 s_Color = s_Entry->IsError
                 ? s_ColRed
                 : (!s_Entry->ToolName.empty() ? s_ColCyan : (!s_Entry->RpcMethod.empty() ? s_ColBlue : s_ColGray));
             ImGui::PushStyleColor(ImGuiCol_Text, s_Color);
             if (ImGui::Selectable(s_Row, s_IsSelected, ImGuiSelectableFlags_AllowDoubleClick)) {
-                m_SelectedRequestValid = true;
-                m_SelectedRequestId = s_Entry->Id;
+                if (m_SelectedRequestValid && m_SelectedRequestId == s_Entry->Id) {
+                    m_SelectedRequestValid = false; // click again to collapse
+                    m_SelectedRequestId = 0;
+                }
+                else {
+                    m_SelectedRequestValid = true;
+                    m_SelectedRequestId = s_Entry->Id;
+                }
             }
             ImGui::PopStyleColor();
-            if (m_SelectedRequestValid && m_SelectedRequestId == s_Entry->Id) {
-                s_Selected = s_Entry;
+
+            if (s_IsSelected) {
+                // Inline detail block (only takes space while this row is expanded).
+                ImGui::Indent(24.0f);
+                ImGui::TextDisabled("#%llu  |  %s  |  %.2f ms  |  HTTP %s %s -> %d",
+                    static_cast<unsigned long long>(s_Entry->Id),
+                    FormatLocalTime(s_Entry->WallTimeMs, true).c_str(),
+                    s_Entry->DurationMs,
+                    s_Entry->HttpMethod.c_str(), s_Entry->Path.c_str(), s_Entry->HttpStatus);
+                if (!s_Entry->RpcMethod.empty() || !s_Entry->ClientName.empty() || !s_Entry->ToolName.empty()) {
+                    std::string s_Meta;
+                    if (!s_Entry->RpcMethod.empty()) s_Meta += "RPC: " + s_Entry->RpcMethod;
+                    if (!s_Entry->ClientName.empty()) s_Meta += (s_Meta.empty() ? "" : "  |  ") + std::string("Client: ") + s_Entry->ClientName;
+                    if (!s_Entry->ToolName.empty()) s_Meta += (s_Meta.empty() ? "" : "  |  ") + std::string("Tool: ") + s_Entry->ToolName;
+                    if (s_Entry->ContentBlocks > 0) s_Meta += "  |  content blocks: " + std::to_string(s_Entry->ContentBlocks);
+                    ImGui::TextDisabled("%s", s_Meta.c_str());
+                }
+                ImGui::TextDisabled("Arguments:");
+                ImGui::TextWrapped("%s", s_Entry->Arguments.empty() ? "(none)" : s_Entry->Arguments.c_str());
+                ImGui::TextDisabled("Result:");
+                ImGui::PushStyleColor(ImGuiCol_Text, s_Entry->IsError ? s_ColRed : s_ColGreen);
+                ImGui::TextWrapped("%s", s_Entry->Result.empty() ? "(empty)" : s_Entry->Result.c_str());
+                ImGui::PopStyleColor();
+                ImGui::Unindent(24.0f);
+                ImGui::Separator();
             }
         }
         if (m_RequestWindowAutoScroll && !m_RequestWindowPause) {
             ImGui::SetScrollHereY(1.0f);
-        }
-        ImGui::EndChild();
-
-        // ---- Details pane ------------------------------------------------------
-        ImGui::BeginChild("##mcp_request_details", ImVec2(0.0f, 0.0f), ImGuiChildFlags_Borders);
-        if (s_Selected != nullptr) {
-            ImGui::TextColored(s_Selected->IsError ? s_ColRed : s_ColGreen, "%s  #%llu",
-                s_Selected->IsError ? "ERROR" : "OK", static_cast<unsigned long long>(s_Selected->Id));
-            ImGui::SameLine();
-            ImGui::TextDisabled("| %s | %.2f ms", FormatLocalTime(s_Selected->WallTimeMs, true).c_str(), s_Selected->DurationMs);
-            ImGui::Text("HTTP: %s %s -> %d", s_Selected->HttpMethod.c_str(), s_Selected->Path.c_str(), s_Selected->HttpStatus);
-            if (!s_Selected->RpcMethod.empty()) {
-                ImGui::SameLine();
-                ImGui::Text("  |  RPC: %s", s_Selected->RpcMethod.c_str());
-            }
-            if (!s_Selected->ClientName.empty()) {
-                ImGui::SameLine();
-                ImGui::TextDisabled("  |  Client: %s", s_Selected->ClientName.c_str());
-            }
-            if (!s_Selected->ToolName.empty()) {
-                ImGui::TextColored(s_ColCyan, "Tool: %s", s_Selected->ToolName.c_str());
-                ImGui::SameLine();
-                if (s_Selected->ContentBlocks > 0) {
-                    ImGui::TextDisabled("  |  content blocks: %d", s_Selected->ContentBlocks);
-                }
-            }
-            ImGui::TextDisabled("Arguments:");
-            ImGui::TextWrapped("%s", s_Selected->Arguments.empty() ? "(none)" : s_Selected->Arguments.c_str());
-            ImGui::TextDisabled("Result:");
-            ImGui::PushStyleColor(ImGuiCol_Text, s_Selected->IsError ? s_ColRed : s_ColGreen);
-            ImGui::TextWrapped("%s", s_Selected->Result.empty() ? "(empty)" : s_Selected->Result.c_str());
-            ImGui::PopStyleColor();
-        }
-        else {
-            ImGui::TextDisabled("Select a request above to inspect its arguments and result.");
-            ImGui::TextDisabled("Feed keeps the newest %zu requests. Everything an MCP client sends (tool calls, lists, health checks) is shown here live.", RequestLog::Capacity());
         }
         ImGui::EndChild();
     }

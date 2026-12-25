@@ -12,7 +12,7 @@ It runs an HTTP server on `127.0.0.1:8765` inside `HITMAN3.exe` and exposes tool
 
 | Item | Path |
 | --- | --- |
-| Mod DLL (v0.3.0) | `C:\Program Files (x86)\Steam\steamapps\common\HITMAN 3\Retail\mods\HitmanMCP.dll` |
+| Mod DLL (v0.3.1) | `C:\Program Files (x86)\Steam\steamapps\common\HITMAN 3\Retail\mods\HitmanMCP.dll` |
 | Plugin settings | `C:\Program Files (x86)\Steam\steamapps\common\HITMAN 3\Retail\mods\hitmanmcp.ini` |
 | Loader config | `C:\Program Files (x86)\Steam\steamapps\common\HITMAN 3\Retail\mods.ini` (has `[hitmanmcp]`) |
 | Backup of original loader config | `Retail\mods.ini.backup-hitmanmcp-20261225-132831` |
@@ -31,7 +31,7 @@ enabled = true
 request_window = true
 ```
 
-The settings are read when the mod loads. Change them only if port `8765` conflicts with something else, then reload the mod or restart the game. `request_window` (default `true`) controls whether the optional **MCP Requests** overlay window opens automatically; you can also toggle it live from the `MCP REQUESTS` button in the ZHMModSDK top bar or the checkbox in the `Hitman MCP` status window.
+The settings are read when the mod loads. Change them only if port `8765` conflicts with something else, then reload the mod or restart the game. `request_window` (default `true`) controls whether the optional **MCP Requests** overlay window opens automatically; you can also toggle it live from the checkbox in the `Hitman MCP` status window (no extra toolbar button is added; the top bar stays as it was).
 
 > **Deploy tip:** do not hot-unload/reload the plugin from the ZHMModSDK ModSelector mid-mission; in testing that triggered a HITMAN stack-overflow crash. Restart the game after replacing `HitmanMCP.dll`.
 
@@ -79,7 +79,7 @@ The settings are read when the mod loads. Change them only if port `8765` confli
    node Tools/mcp_client.mjs call get_contract_info
    ```
 
-You can also open the SDK overlay in-game (`F1` for focus, `F2` for visibility on this setup). The top bar has two buttons: **MCP SERVER** opens the status window, and **MCP REQUESTS** toggles the separate request-feed window.
+You can also open the SDK overlay in-game (`F1` for focus, `F2` for visibility on this setup) and click **MCP SERVER** in the top bar to see the server status window. The separate **MCP Requests** feed window opens automatically with the overlay (when `request_window = true`) and has its own close button; you can re-open it from the checkbox in the status window.
 
 ### MCP Requests overlay window (for demos / streaming)
 
@@ -91,9 +91,9 @@ A separate, optional ImGui window titled **MCP Requests** opens with the SDK ove
   colored by kind — cyan for tool calls, blue for other JSON-RPC methods, gray for plain HTTP (`GET /health`, `OPTIONS`), red for errors.
 - Every handled HTTP request is recorded by the server thread (thread-safe), including `initialize`, `ping`, `tools/list`, `tools/call` (tool name, compact arguments preview, compact result/error preview, MCP content-block count) and `GET /health`. The `initialize` entry also shows the connected client's `clientInfo` name/version.
 - Controls: `Clear`, `Pause` (freeze the view while recording continues), `Auto-scroll`, `Hide health/CORS`, and a text `Filter` (matches tool, RPC method, HTTP path, arguments, result, client).
-- Click any row to inspect it in the detail pane below: full local timestamp, HTTP status, RPC method, client, tool, duration, arguments preview and result/error preview.
+- Click any row to toggle an inline detail block right under it (no permanently reserved space): full local timestamp, HTTP status, RPC method, client, tool, content blocks, duration, arguments and result/error. Click again to collapse.
 
-Verified live against HITMAN 3 3.300.1.0: the window rendered in the SDK overlay with the `MCP REQUESTS` toolbar button, live counters (`10 requests | 5 tool calls | 3 errors`), color-coded rows (including a red `ERR` row for a failing `get_player` at the title screen and an unknown-tool error) and the detail pane.
+Verified live against HITMAN 3 3.300.1.0: the window rendered in the SDK overlay (top bar unchanged, only the original `MCP SERVER` button) with live counters (`10 requests | 5 tool calls | 3 errors`) and color-coded rows including a red `ERR` row for a failing `get_player` at the title screen and an unknown-tool error; the list fills the window and row details expand inline.
 
 ### Playing through the menus
 
@@ -271,7 +271,7 @@ This project is distributed under the **GNU General Public License v3.0** (see `
 
 Tested against HITMAN 3 `3.300.1.0` + installed ZHMModSDK `4.2.1` with Peacock running locally:
 
-- Plugin loads at startup; MCP HTTP/JSON-RPC server covered by an automated harness; `/health` reports version `0.3.0`; `tools/list` reports 52 tools.
+- Plugin loads at startup; MCP HTTP/JSON-RPC server covered by an automated harness; `/health` reports version `0.3.1`; `tools/list` reports 52 tools.
 - Core tools: `get_state`, `get_player`, `get_camera`, `get_actors`, `get_actor`, `get_time_scale`, `set_time_scale`, `set_paused`, `set_player_invincible`, `teleport_player` (position, yaw/pitch/roll round-trip, restore), `teleport_actor`, `world_to_screen`, `screen_to_world`.
 - Input/screen: `press_key enter` advanced the title screen and navigated menus; `mouse_button` selected the Guided Training tile and PLAY; `key_down/up w` moved the player (~2.5–2.8 m/s); `move_mouse dx=±50` changed camera yaw by ∓3.44° (≈0.0688°/count, +dx turns right, +dy looks down); `screenshot` returned PNG/JPEG metadata plus an inline `image` block and saved 2560x1440 captures.
 - Automation: `walk_to` walked to a target straight ahead and also completed a 145° turn onto a target behind, reaching within ~0.2–0.35 m in ~1.3–1.6 s; `aim_at` aligned to an actor's head within tolerance in ~0.16 s; `shoot` fired a round at a point target with RMB aim; `run_sequence` executed a 7-step walk/wait/aim/key sequence in ~2.8 s; `cancel_action` cancelled a walk, released keys and stopped the player.
