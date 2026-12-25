@@ -67,10 +67,10 @@ Health check: `GET http://127.0.0.1:8765/health` → `{"status":"ok","version":"
 
 **Endpoint:** `http://127.0.0.1:8765/mcp` — Streamable HTTP, JSON responses only, stateless, **no authentication**. The game must be running for the server to exist.
 
-> **Not sure how to set it up for your client? Let your agent do it.** Paste this into Claude Code, Codex, OpenCode, Cursor, Copilot, Antigravity, or whichever AI client you use:
+> **Don't want to edit configs? Just ask your AI agent:**
 >
 > ```text
-> Add the "hitman" MCP server to this client for me. It is a stateless Streamable HTTP server at http://127.0.0.1:8765/mcp with no authentication, no headers and JSON responses. Use this client's native command or the right config file (Claude Code: claude mcp add --transport http hitman http://127.0.0.1:8765/mcp; Codex: codex mcp add hitman --url http://127.0.0.1:8765/mcp; OpenCode: opencode mcp add hitman --global --url http://127.0.0.1:8765/mcp). Preserve all of my existing settings, then verify the server shows as connected and lists its tools.
+> Add the "hitman" MCP server to this client: http://127.0.0.1:8765/mcp (Streamable HTTP, no auth). Verify it connects.
 > ```
 
 ### Claude Code ([docs](https://code.claude.com/docs/en/mcp))
