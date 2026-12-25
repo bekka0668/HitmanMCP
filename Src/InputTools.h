@@ -16,6 +16,9 @@ namespace InputTools {
     // Releases every keyboard key and mouse button tracked by this module.
     void ReleaseAll();
 
+    // True if any keyboard key or mouse button injected by this module is currently held down.
+    bool AnyInputHeld();
+
     // True if the mod is allowed to bring the game window to the foreground automatically
     // when injecting input. Disabled by default (ini: [general] steal_focus = true enables).
     void SetStealFocus(bool p_Enable);

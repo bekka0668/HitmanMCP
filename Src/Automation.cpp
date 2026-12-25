@@ -1270,6 +1270,10 @@ namespace Automation {
         InputTools::ReleaseAll();
     }
 
+    std::string ActiveJobName() {
+        return g_Job.m_State == "running" ? g_Job.m_Name : std::string();
+    }
+
     bool TryCall(const std::string& p_Name, const nlohmann::json& p_Arguments, McpToolResult& p_Result) {
         const uint64_t s_Now = GetTickCount64();
         if (p_Name == "walk_to") {

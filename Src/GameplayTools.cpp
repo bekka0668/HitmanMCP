@@ -1,5 +1,6 @@
 #include "GameplayTools.h"
 
+#include "Automation.h"
 #include "InputTools.h"
 #include "ToolArgs.h"
 
@@ -22,10 +23,14 @@
 #include <Glacier/ZPrimitives.h>
 #include <Glacier/ZSpatialEntity.h>
 #include <Glacier/ZString.h>
+#include <Glacier/ZGameKeywordManager.h>
 
 #include <algorithm>
+#include <atomic>
+#include <unordered_map>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <map>
 #include <optional>
@@ -33,6 +38,9 @@
 #include <vector>
 
 namespace {
+    bool IsItemIllegal(const ZItemConfigDescriptor* p_Desc);
+    bool IsItemHoldable(const ZItemConfigDescriptor* p_Desc);
+
     std::string ToStd(const ZString& p_String) {
         return std::string(p_String.c_str(), p_String.size());
     }
@@ -1016,9 +1024,13 @@ namespace {
             ++s_TotalItems;
             std::string s_Title;
             std::string s_ItemId;
+            bool s_Illegal = false;
+            bool s_Holdable = false;
             if (const ZItemConfigDescriptor* s_Desc = s_Item->m_pItemConfigDescriptor) {
                 s_Title = ToStd(s_Desc->m_sTitle);
                 s_ItemId = GuidToString(s_Desc->m_ItemID);
+                s_Illegal = IsItemIllegal(s_Desc);
+                s_Holdable = IsItemHoldable(s_Desc);
             }
             if (!s_Query.empty()) {
                 const std::string s_Haystack = ToLower(s_Title + "\n" + s_ItemId);
@@ -1043,7 +1055,9 @@ namespace {
                 { "id", std::to_string(GetEntityId(s_Ref)) },
                 { "title", s_Title },
                 { "item_id", s_ItemId },
-                { "has_owner", static_cast<bool>(s_Item->m_pOwner) }
+                { "has_owner", static_cast<bool>(s_Item->m_pOwner) },
+                { "illegal", s_Illegal },
+                { "holdable", s_Holdable }
             };
             if (s_HasPosition) {
                 s_Json["position"] = Vec3Json(s_Position);
@@ -1155,6 +1169,175 @@ namespace {
         };
     }
 
+    std::string EntityTypeNameSimple(const ZEntityRef& p_Entity) {
+        if (!p_Entity || !p_Entity->GetType() || !p_Entity->GetType()->m_pInterfaceData) {
+            return {};
+        }
+        for (const auto& s_Interface : *p_Entity->GetType()->m_pInterfaceData) {
+            if (!s_Interface.m_Type || !s_Interface.m_Type->GetTypeInfo() || !s_Interface.m_Type->GetTypeInfo()->pszTypeName) {
+                continue;
+            }
+            const char* s_Name = s_Interface.m_Type->GetTypeInfo()->pszTypeName;
+            if (std::strcmp(s_Name, "ZEntity") != 0 && std::strcmp(s_Name, "void") != 0) {
+                return s_Name;
+            }
+        }
+        return {};
+    }
+
+    bool IsReadableMemoryRange(const void* p_Address, const size_t p_Size) {
+        if (p_Address == nullptr || p_Size == 0) {
+            return false;
+        }
+        MEMORY_BASIC_INFORMATION s_Info{};
+        if (VirtualQuery(p_Address, &s_Info, sizeof(s_Info)) == 0) {
+            return false;
+        }
+        if (s_Info.State != MEM_COMMIT || (s_Info.Protect & PAGE_GUARD) != 0 || (s_Info.Protect & PAGE_NOACCESS) != 0) {
+            return false;
+        }
+        const uintptr_t s_Start = reinterpret_cast<uintptr_t>(p_Address);
+        const uintptr_t s_End = reinterpret_cast<uintptr_t>(s_Info.BaseAddress) + s_Info.RegionSize;
+        return s_Start + p_Size <= s_End;
+    }
+
+    // Item config flags inside ZItemConfigDescriptor::m_ItemConfig (HITMAN 3 build 3.300.1.0).
+    // SItemConfig starts at descriptor + 0x50 (right after m_sTitle); in its padded region
+    // byte +0xAA is the "Illegal Item" badge flag (red HUD tag; true for ICA Remote Explosive,
+    // Flash Grenade and pistols, false for Coin/Camera/Lockpick/Fiber Wire/Detonator) and
+    // byte +0xAB marks items that can be held/equipped (false for e.g. Detonator/Camera).
+    bool ItemConfigFlag(const ZItemConfigDescriptor* p_Desc, const size_t p_ConfigOffset) {
+        if (p_Desc == nullptr || !IsReadableMemoryRange(p_Desc, 0x100)) {
+            return false;
+        }
+        const auto* s_Config = reinterpret_cast<const uint8_t*>(p_Desc) + 0x50;
+        return s_Config[p_ConfigOffset] != 0;
+    }
+
+    bool IsItemIllegal(const ZItemConfigDescriptor* p_Desc) {
+        return ItemConfigFlag(p_Desc, 0xAA);
+    }
+
+    bool IsItemHoldable(const ZItemConfigDescriptor* p_Desc) {
+        return ItemConfigFlag(p_Desc, 0xAB);
+    }
+
+    struct HeldItemState {
+        bool m_FoundController = false;
+        bool m_HasItem = false;
+        uint64_t m_EntityId = 0;
+        std::string m_Title;
+        std::string m_ItemId;
+        int m_ItemType = -1;
+        bool m_Illegal = false;
+        bool m_Holdable = false;
+    };
+
+    // The item currently in the player's hand is tracked by ZCharacterSubcontrollerHands,
+    // which holds a ZEntityRef to the held ZHM5Item at offset 0xd8 (null when both hands are
+    // empty / the item is holstered in inventory or on the back).
+    HeldItemState ReadHeldItem() {
+        HeldItemState s_Out;
+        IModSDK* s_Sdk = SDK();
+        if (s_Sdk == nullptr) {
+            return s_Out;
+        }
+        const TEntityRef<ZHitman5> s_Local = s_Sdk->GetLocalPlayer();
+        if (!s_Local || !s_Local.m_pInterfaceRef || !s_Local.m_entityRef) {
+            return s_Out;
+        }
+        ZHitman5* s_Hitman = s_Local.m_pInterfaceRef;
+        ZCharacter* s_Char = s_Hitman->m_pCharacter.m_pInterfaceRef;
+        if (s_Char == nullptr || !IsReadableMemoryRange(s_Char, sizeof(ZCharacter))) {
+            return s_Out;
+        }
+        ZCharacterSubcontrollerContainer* s_Container = s_Char->m_rSubcontrollerContainer.m_pInterfaceRef;
+        if (s_Container == nullptr || !IsReadableMemoryRange(s_Container, 0x1D8)) {
+            return s_Out;
+        }
+        void* s_Hands = nullptr;
+        for (const auto& s_CtrlRef : s_Container->m_aReferencedControllers) {
+            if (s_CtrlRef.m_pInterfaceRef == nullptr) {
+                continue;
+            }
+            if (EntityTypeNameSimple(s_CtrlRef.m_entityRef) == "ZCharacterSubcontrollerHands") {
+                s_Hands = s_CtrlRef.m_pInterfaceRef;
+                break;
+            }
+        }
+        if (s_Hands == nullptr || !IsReadableMemoryRange(s_Hands, 0x100)) {
+            return s_Out;
+        }
+        s_Out.m_FoundController = true;
+        uint64_t s_HandObj = 0;
+        std::memcpy(&s_HandObj, reinterpret_cast<const uint8_t*>(s_Hands) + 0xd8, sizeof(s_HandObj));
+        if (s_HandObj == 0 || !IsReadableMemoryRange(reinterpret_cast<const void*>(s_HandObj), 0x10)) {
+            return s_Out;
+        }
+        ZEntityRef s_Ref{};
+        std::memcpy(&s_Ref, &s_HandObj, sizeof(s_Ref));
+        ZHM5Item* s_Item = s_Ref.QueryInterface<ZHM5Item>();
+        if (s_Item == nullptr) {
+            return s_Out;
+        }
+        s_Out.m_HasItem = true;
+        s_Out.m_EntityId = GetEntityId(s_Ref);
+        if (const ZItemConfigDescriptor* s_Desc = s_Item->m_pItemConfigDescriptor) {
+            s_Out.m_Title = ToStd(s_Desc->m_sTitle);
+            s_Out.m_ItemId = GuidToString(s_Desc->m_ItemID);
+            s_Out.m_ItemType = static_cast<int>(s_Desc->m_ItemConfig.m_ItemType);
+            s_Out.m_Illegal = IsItemIllegal(s_Desc);
+            s_Out.m_Holdable = IsItemHoldable(s_Desc);
+        }
+        return s_Out;
+    }
+
+    nlohmann::json HeldItemJson(const HeldItemState& p_State) {
+        if (!p_State.m_HasItem) {
+            return nullptr;
+        }
+        return {
+            { "id", std::to_string(p_State.m_EntityId) },
+            { "title", p_State.m_Title },
+            { "item_id", p_State.m_ItemId },
+            { "item_type", p_State.m_ItemType },
+            { "illegal", p_State.m_Illegal },
+            { "holdable", p_State.m_Holdable }
+        };
+    }
+
+    // Auto-holster (ini: [general] auto_holster_illegal, default true): when an "Illegal Item"
+    // is in hand and not being used (not aiming/shooting/running a custom sequence), tap H.
+    std::atomic<bool> g_AutoHolsterIllegal{ true };
+    uint64_t g_NextHandCheckMs = 0;
+    uint64_t g_HolsterItemEntityId = 0;
+    int g_HolsterAttempts = 0;
+    uint64_t g_LastHolsterPressMs = 0;
+
+    nlohmann::json ToolHolsterItem(const nlohmann::json&) {
+        const HeldItemState s_Held = ReadHeldItem();
+        if (!s_Held.m_FoundController) {
+            throw ToolArgs::Error("The player's hands controller is not available right now (the game may still be loading).");
+        }
+        if (!s_Held.m_HasItem) {
+            return { { "ok", true }, { "holstered", false }, { "reason", "nothing_in_hand" } };
+        }
+        if (!InputTools::EnsureForeground(true)) {
+            return InputTools::NotForegroundResult({ { "action", "holster" }, { "item", HeldItemJson(s_Held) } });
+        }
+        g_LastHolsterPressMs = GetTickCount64();
+        g_HolsterAttempts = 100; // no automatic retry right after a manual holster press
+        const bool s_Sent = InputTools::InjectKeyTap("h", 120, true);
+        return {
+            { "ok", s_Sent },
+            { "action", "holster" },
+            { "key", "h" },
+            { "pressed", s_Sent },
+            { "item", HeldItemJson(s_Held) },
+            { "note", "Pressed H to holster. The holster animation takes a moment; call get_player_inventory to confirm held_item is null." }
+        };
+    }
+
     nlohmann::json ToolGetPlayerInventory(const nlohmann::json&) {
         auto s_Local = SDK()->GetLocalPlayer();
         if (!s_Local || !s_Local.m_pInterfaceRef) {
@@ -1169,8 +1352,16 @@ namespace {
             s_Result["hp"] = s_Hitman->m_pHealth->m_fHitPoints.Get();
             s_Result["max_hp"] = s_Hitman->m_pHealth->m_fMaxHitPoints.Get();
         }
-        // NOTE: Deep inventory/subcontroller traversal is intentionally not done here; use
-        // get_state/get_player for reliable player data and list_items/list_actions for the world.
+        const HeldItemState s_Held = ReadHeldItem();
+        s_Result["held_item"] = HeldItemJson(s_Held);
+        s_Result["holding_illegal_item"] = s_Held.m_HasItem && s_Held.m_Illegal;
+        s_Result["auto_holster_illegal"] = g_AutoHolsterIllegal.load(std::memory_order_relaxed);
+        if (s_Held.m_HasItem && s_Held.m_Illegal) {
+            s_Result["hint"] = "You are holding an ILLEGAL item (red HUD badge). If you do not need it in hand right now, holster it with holster_item or press H - holding it visibly can get you spotted/trespassed. With auto_holster_illegal=true the mod also holsters illegal items automatically when idle or walking (not while aiming/shooting/run_sequence).";
+        }
+        else if (s_Held.m_HasItem) {
+            s_Result["hint"] = "The item in hand is not illegal. Use holster_item (or press H) to put it away.";
+        }
         return s_Result;
     }
 
@@ -1189,26 +1380,75 @@ namespace {
         { "revive_actor", &ToolReviveActor },
         { "list_items", &ToolListItems },
         { "list_actions", &ToolListActions },
-        { "get_player_inventory", &ToolGetPlayerInventory }
+        { "get_player_inventory", &ToolGetPlayerInventory },
+        { "holster_item", &ToolHolsterItem }
     };
 }
 
 namespace GameplayTools {
+    void SetAutoHolsterIllegal(const bool p_Enable) {
+        g_AutoHolsterIllegal.store(p_Enable, std::memory_order_relaxed);
+    }
+
+    bool IsAutoHolsterIllegal() {
+        return g_AutoHolsterIllegal.load(std::memory_order_relaxed);
+    }
+
     void Tick(const uint64_t p_NowMs) {
-        if (!g_SubduePending || p_NowMs < g_SubdueNextTapAtMs) {
+        if (g_SubduePending) {
+            if (p_NowMs >= g_SubdueNextTapAtMs) {
+                if (g_SubdueTapsRemaining > 0) {
+                    InputTools::InjectKeyTap("q", g_SubdueHoldMs, true);
+                    --g_SubdueTapsRemaining;
+                    g_SubdueNextTapAtMs = p_NowMs + g_SubdueTapIntervalMs;
+                    if (g_SubdueTapsRemaining == 0) {
+                        g_SubduePending = false;
+                    }
+                }
+                else {
+                    g_SubduePending = false;
+                }
+            }
             return;
         }
-        if (g_SubdueTapsRemaining > 0) {
-            InputTools::InjectKeyTap("q", g_SubdueHoldMs, true);
-            --g_SubdueTapsRemaining;
-            g_SubdueNextTapAtMs = p_NowMs + g_SubdueTapIntervalMs;
-            if (g_SubdueTapsRemaining == 0) {
-                g_SubduePending = false;
-            }
+
+        // Auto-holster illegal items that are merely being carried around.
+        if (p_NowMs < g_NextHandCheckMs) {
+            return;
         }
-        else {
-            g_SubduePending = false;
+        g_NextHandCheckMs = p_NowMs + 350;
+        const HeldItemState s_Held = ReadHeldItem();
+        if (!s_Held.m_HasItem) {
+            g_HolsterItemEntityId = 0;
+            g_HolsterAttempts = 0;
+            return;
         }
+        if (s_Held.m_EntityId != g_HolsterItemEntityId) {
+            g_HolsterItemEntityId = s_Held.m_EntityId;
+            g_HolsterAttempts = 0;
+        }
+        if (!g_AutoHolsterIllegal.load(std::memory_order_relaxed) || !s_Held.m_Illegal) {
+            return;
+        }
+        if (g_HolsterAttempts >= 4) {
+            return;
+        }
+        // A pickup/equip animation can swallow the first H press, so retry a few times.
+        if (p_NowMs - g_LastHolsterPressMs < 1200) {
+            return;
+        }
+        if (!InputTools::IsGameForeground() || InputTools::AnyInputHeld()) {
+            return;
+        }
+        const std::string s_Job = Automation::ActiveJobName();
+        if (s_Job == "shoot" || s_Job == "aim_at" || s_Job == "run_sequence") {
+            return;
+        }
+        if (!InputTools::InjectKeyTap("h", 120, true)) {
+            return;
+        }
+        g_LastHolsterPressMs = p_NowMs;
+        ++g_HolsterAttempts;
     }
 
     void Shutdown() {
@@ -1339,7 +1579,7 @@ namespace GameplayTools {
             },
             {
                 "name": "list_items",
-                "description": "List item entities (ZHM5Item) in the current scene with their display title, repository item id, position and distance to the player, nearest first. Filter by 'query' substring on title/item id and 'max_distance' metres. Useful for locating weapons, keys, tools, disguises and objective items to walk to and pick up.",
+                "description": "List item entities (ZHM5Item) in the current scene with their display title, repository item id, position and distance to the player, nearest first. Each item also reports 'illegal' (it shows the red Illegal Item HUD badge when held visibly) and 'holdable' (can be held in hand). Filter by 'query' substring on title/item id and 'max_distance' metres. Useful for locating weapons, keys, tools, disguises and objective items to walk to and pick up.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -1365,7 +1605,16 @@ namespace GameplayTools {
             },
             {
                 "name": "get_player_inventory",
-                "description": "Get the local player's current outfit/disguise (id, common name, title, kit id, charset, variation) and health. World items/actions are available through list_items and list_actions.",
+                "description": "Get the local player's outfit/disguise (id, common name, title, kit id, charset, variation), health, and the item currently in hand: held_item {id, title, item_id, item_type, illegal, holdable} or null, plus holding_illegal_item and auto_holster_illegal. 'illegal' is the game's red Illegal Item HUD flag (e.g. ICA Remote Explosive, Flash Grenade, pistols): holding such an item visibly can get you spotted/trespassed, so holster it with holster_item (or H) when not needed. World items/actions are available through list_items and list_actions.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": false
+                }
+            },
+            {
+                "name": "holster_item",
+                "description": "Put away (holster) the item currently in the player's hand by pressing H. Reports the item that was in hand. If nothing is held it returns ok with holstered:false. Illegal items (get_player_inventory.held_item.illegal / holding_illegal_item) should be holstered whenever you do not need them in hand. Requires HITMAN in the foreground (otherwise not_foreground). Note: with auto_holster_illegal=true (default) the mod also holsters illegal items automatically when idle/walking.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {},

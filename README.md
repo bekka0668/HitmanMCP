@@ -2,7 +2,7 @@
 
 An in-game **MCP (Model Context Protocol) server** for [HITMAN 3](https://store.steampowered.com/app/1659040/) (World of Assassination, game build 3.300.1.0), built as a plugin for [ZHMModSDK](https://github.com/OrfeasZ/ZHMModSDK) 4.2.1.
 
-It lets an AI agent observe and play the local single-player game: input injection, screenshots, pathfinding walking, aiming/shooting, disguises, subduing NPCs, mission intel and more (53 tools) — plus built-in agent rules/playbook so it doesn't do dumb stuff.
+It lets an AI agent observe and play the local single-player game: input injection, screenshots, pathfinding walking, aiming/shooting, disguises, subduing NPCs, mission intel and more (54 tools) — plus built-in agent rules/playbook so it doesn't do dumb stuff.
 
 > **Offline / single-player only.** The server binds to `127.0.0.1`. Do not use it to cheat on official online servers.
 
@@ -35,12 +35,14 @@ enabled = true
 request_window = true
 request_window_overlay = true
 steal_focus = false
+auto_holster_illegal = true
 ```
 
 - `port` — change if `8765` is taken.
 - `request_window` — show the in-game **MCP Requests** feed window (default `true`).
 - `request_window_overlay` — keep that window as a dimmed overlay after closing the SDK overlay (default `true`).
 - `steal_focus` — let input tools bring HITMAN to the front automatically (default `false`; tools return `not_foreground` instead, and the agent can call `focus_game`).
+- `auto_holster_illegal` — automatically holster (tap `H`) an illegal item that is only being carried around while idle/walking (default `true`; never while aiming/shooting).
 
 Log file: `Retail\mods\HitmanMCP.log`. A local [Peacock](https://thepeacockproject.org/) server or offline mode both work.
 
@@ -61,7 +63,7 @@ node Tools/mcp_client.mjs list
 node Tools/mcp_client.mjs call get_state
 ```
 
-Health check: `GET http://127.0.0.1:8765/health` → `{"status":"ok","version":"0.4.0",...}`
+Health check: `GET http://127.0.0.1:8765/health` → `{"status":"ok","version":"0.5.0",...}`
 
 ---
 
@@ -207,7 +209,7 @@ The server ships rules so an AI agent plays sensibly instead of brute-forcing:
 - Full playbook: tool **`get_agent_guide`** (movement, stuck recovery, doors/popups, trespassing/outfits, witness checks, Silent Assassin do's and don'ts, focus safety).
 - Agent Skill: copy [Skills/hitman/SKILL.md](Skills/hitman/SKILL.md) into your agent's skills folder (e.g. `.claude/skills/hitman/` or `~/.config/opencode/skills/hitman/`), or simply ask: "fetch the hitman skill from the HitmanMCP repo and use it".
 
-## What the AI can do (53 tools)
+## What the AI can do (54 tools)
 
 | Group | Tools |
 | --- | --- |
@@ -215,7 +217,7 @@ The server ships rules so an AI agent plays sensibly instead of brute-forcing:
 | Input & screen | `press_key`, `key_down`, `key_up`, `move_mouse`, `mouse_button`, `mouse_wheel`, `type_text`, `release_input`, `focus_game`, `get_input_state`, `screenshot` |
 | Automation | `walk_to_xyz` (pathfinding, no teleport), `plan_path`, `nav_grid_info`, `walk_to`, `walk_path`, `aim_at`, `shoot`, `run_sequence`, `get_action_status`, `cancel_action` |
 | Reflection | `list_entities`, `get_entity`, `set_entity_property`, `signal_entity_pin`, `list_types` |
-| Gameplay | `list_outfits`, `set_disguise`, `find_subdue_targets`, `get_area_intel`, `kill_actor`, `subdue_actor`, `revive_actor`, `list_items`, `list_actions`, `get_player_inventory` |
+| Gameplay | `list_outfits`, `set_disguise`, `find_subdue_targets`, `get_area_intel`, `kill_actor`, `subdue_actor`, `revive_actor`, `list_items`, `list_actions`, `get_player_inventory` (incl. held item + illegal flag), `holster_item` |
 | Mission | `get_contract_info`, `list_entrances`, `list_stashpoints` |
 
 Quick tips for the agent:
@@ -225,6 +227,7 @@ Quick tips for the agent:
 - Prefer `walk_to_xyz` over teleporting; it plans over the game's nav grid and works across floors/stairs.
 - Automation tools start a job and return immediately — poll `get_action_status` until `done` or `failed`.
 - Before sneaking/subduing, check `get_area_intel` (trespassing/outfits) and `find_subdue_targets` / `subdue_actor` with `dry_run: true` (witnesses).
+- `get_player_inventory` shows the item in hand and whether it is an **illegal item** (red HUD badge). Illegal items are holstered automatically when idle/walking (`auto_holster_illegal`); use `holster_item` (H) at any time to put one away.
 
 Full tool docs are built into the MCP `tools/list` descriptions and available in the [release notes](https://github.com/bekka0668/HitmanMCP/releases).
 

@@ -2,6 +2,7 @@
 
 #include "ExtraTools.h"
 #include "GameTools.h"
+#include "GameplayTools.h"
 #include "InputTools.h"
 #include "Log.h"
 
@@ -23,7 +24,7 @@
 #include <ctime>
 
 namespace {
-    constexpr const char* c_ModVersion = "0.4.0";
+    constexpr const char* c_ModVersion = "0.5.0";
     constexpr int64_t c_DefaultPort = 8765;
     constexpr auto c_ToolCallTimeout = std::chrono::milliseconds(10000);
 
@@ -121,6 +122,11 @@ void HitmanMCP::Init() {
     m_StealFocus = GetSettingBool("general", "steal_focus", false);
     InputTools::SetStealFocus(m_StealFocus);
 
+    // Auto-holster illegal items (red "Illegal Item" HUD badge) when they are just being
+    // carried around (idle/walking); never while aiming, shooting or running a custom sequence.
+    m_AutoHolsterIllegal = GetSettingBool("general", "auto_holster_illegal", true);
+    GameplayTools::SetAutoHolsterIllegal(m_AutoHolsterIllegal);
+
     // Optional separate "MCP Requests" overlay window (live request feed for demos).
     m_ShowRequestWindow = GetSettingBool("general", "request_window", true);
     // When true (default) the window stays on screen (dimmed, game input unaffected) after
@@ -148,7 +154,8 @@ void HitmanMCP::Init() {
         ", port=", static_cast<unsigned>(m_Port),
         ", request_window=", m_ShowRequestWindow ? "true" : "false",
         ", request_window_overlay=", m_RequestWindowOverlay ? "true" : "false",
-        ", steal_focus=", m_StealFocus ? "true" : "false"
+        ", steal_focus=", m_StealFocus ? "true" : "false",
+        ", auto_holster_illegal=", m_AutoHolsterIllegal ? "true" : "false"
     ));
 
     if (!m_Enabled) {

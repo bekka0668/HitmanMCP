@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
 
 #include <nlohmann/json.hpp>
 
@@ -12,6 +13,10 @@ namespace Automation {
 
     // Cancels any active task and releases injected input.
     void Shutdown();
+
+    // Name of the currently running async job ("walk_xyz", "walk_to", "walk_path", "aim_at",
+    // "shoot", "run_sequence"), or an empty string when no job is running.
+    std::string ActiveJobName();
 
     nlohmann::json ListTools();
     bool TryCall(const std::string& p_Name, const nlohmann::json& p_Arguments, McpToolResult& p_Result);

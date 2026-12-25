@@ -555,6 +555,10 @@ namespace InputTools {
         }
     }
 
+    bool AnyInputHeld() {
+        return AnyInputTracked();
+    }
+
     void Tick(const uint64_t p_NowMs) {
         if (AnyInputTracked() && !IsGameForeground()) {
             ReleaseAll();

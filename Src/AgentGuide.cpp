@@ -3,7 +3,7 @@
 #include <string>
 
 namespace {
-    const char* c_Instructions = R"TEXT(HitmanMCP lets you observe and play HITMAN 3 (offline single-player only). Start with get_state; if player_present is false, wait or ask the user. Call get_agent_guide for the full playbook. Prefer walk_to_xyz (pathfinding, no teleport) over teleporting; walk_to_xyz/walk_to/walk_path/aim_at/shoot/run_sequence start an async job, so poll get_action_status until it is done or failed and never start another action while one runs. If you get stuck: cancel_action, take a screenshot, replan (doors: E opens, G then Enter uses the lockpick, X vaults; press Enter to dismiss paused popups). Watch get_area_intel and the HUD for TRESPASSING/SEARCHING/COMBAT: leave restricted areas or change into a matching disguise; never fire into crowds or kill non-targets; check witnesses with find_subdue_targets or subdue_actor dry_run before knocking anyone out. If a tool returns not_foreground, the mod will not steal focus by default: call focus_game only when the user is okay with the game coming to the front. All tools run on the game thread and can time out while a scene is loading; wait and retry. Keep list/contract output small with filters and limits.)TEXT";
+    const char* c_Instructions = R"TEXT(HitmanMCP lets you observe and play HITMAN 3 (offline single-player only). Start with get_state; if player_present is false, wait or ask the user. Call get_agent_guide for the full playbook. Prefer walk_to_xyz (pathfinding, no teleport) over teleporting; walk_to_xyz/walk_to/walk_path/aim_at/shoot/run_sequence start an async job, so poll get_action_status until it is done or failed and never start another action while one runs. If you get stuck: cancel_action, take a screenshot, replan (doors: E opens, G then Enter uses the lockpick, X vaults; press Enter to dismiss paused popups). Watch get_area_intel and the HUD for TRESPASSING/SEARCHING/COMBAT: leave restricted areas or change into a matching disguise; never fire into crowds or kill non-targets; check witnesses with find_subdue_targets or subdue_actor dry_run before knocking anyone out. Check get_player_inventory for held_item/holding_illegal_item and holster illegal items (holster_item or H) when not needed - don't walk around holding them (auto_holster_illegal does this for you when idle/walking). If a tool returns not_foreground, the mod will not steal focus by default: call focus_game only when the user is okay with the game coming to the front. All tools run on the game thread and can time out while a scene is loading; wait and retry. Keep list/contract output small with filters and limits.)TEXT";
 
     const char* c_FullGuide = R"TEXT(# HitmanMCP - Agent Playbook
 
@@ -56,6 +56,14 @@ Never use these tools on official online servers.
 - Do not leave knocked-out or dead bodies in open, patrolled areas.
 - Avoid `kill_actor` (instant lethal) and public gunfire.
 - Verify the target is down with `get_actor`. `get_contract_info` shows the contract objectives/targets and loadout from contract data; there is no live objective-state readout yet.
+
+## Holding items, illegal items and holstering
+
+- `get_player_inventory` reports `held_item` (the item currently in your hand: title, item type, `illegal`, `holdable`) or `null`, plus `holding_illegal_item` and `auto_holster_illegal`. `list_items` also reports `illegal` for every item.
+- `illegal: true` is the game's red **ILLEGAL ITEM** HUD badge (e.g. ICA Remote Explosive, Flash Grenade, pistols). Walking around with an illegal item in hand gets you spotted/trespassed quickly.
+- If you do not need the item in hand right now, holster it: call `holster_item` (presses H) or press `H` yourself. Press `H` again to take it back out.
+- With `auto_holster_illegal = true` (default in `hitmanmcp.ini`) the mod automatically taps H when an illegal item is in hand and you are only idle or walking. It does NOT holster while a `shoot` / `aim_at` / `run_sequence` job is running, while a mouse/key input is held, or when the game is not in the foreground. Set `auto_holster_illegal = false` to manage it manually.
+- After a `shoot` job finishes the weapon is holstered automatically after a short delay (or call `holster_item`); re-draw by selecting the item in the inventory (Tab) or pressing the item hotkey.
 
 ## Items and interactions
 

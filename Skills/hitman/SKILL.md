@@ -94,6 +94,23 @@ these rules in the MCP `initialize` instructions and exposes the full text via `
   objectives/targets and loadout from contract data; there is no live objective-state readout
   yet.
 
+## Holding items, illegal items and holstering
+
+- `get_player_inventory` reports `held_item` (item currently in hand: title, item type, `illegal`,
+  `holdable`) or `null`, plus `holding_illegal_item` and `auto_holster_illegal`. `list_items`
+  reports `illegal` for every item.
+- `illegal: true` is the game's red **ILLEGAL ITEM** HUD badge (e.g. ICA Remote Explosive,
+  Flash Grenade, pistols). Walking around with an illegal item in hand gets you spotted or
+  trespassed quickly.
+- If you do not need the item in hand right now, holster it: call `holster_item` (presses H) or
+  press `H` yourself. Press `H` again to take it back out.
+- With `auto_holster_illegal = true` (default in `hitmanmcp.ini`) the mod automatically taps H
+  when an illegal item is in hand and you are only idle or walking. It does NOT holster while a
+  `shoot` / `aim_at` / `run_sequence` job is running, while a mouse/key input is held, or when
+  the game is not foreground. Set `auto_holster_illegal = false` to manage it manually.
+- After a `shoot` job finishes the weapon is holstered automatically after a short delay (or call
+  `holster_item`).
+
 ## Items and interactions
 
 - `list_items` (use `query`/`max_distance`) finds weapons, tools, keys and items; walk close
