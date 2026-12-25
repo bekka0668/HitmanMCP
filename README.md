@@ -128,52 +128,29 @@ Or `opencode.json` (OpenCode 2.x):
 
 OpenCode 1.x: put `"hitman": { "type": "remote", "url": "...", "oauth": false, "enabled": true }` directly under `"mcp"` instead of `"mcp.servers"`.
 
-### Claude Desktop (via [mcp-remote](https://www.npmjs.com/package/mcp-remote) bridge)
+### Antigravity ([docs](https://antigravity.google/docs/mcp))
 
-Claude Desktop's cloud connectors cannot reach `localhost`, so bridge to the HTTP endpoint with `mcp-remote` (needs [Node.js](https://nodejs.org/) 18+). Edit `claude_desktop_config.json` (`%APPDATA%\Claude\` on Windows, `~/Library/Application Support/Claude/` on macOS, `~/.config/Claude/` on Linux) and restart Claude Desktop:
+```bash
+agy mcp add hitman http://127.0.0.1:8765/mcp
+```
+
+Or edit `~/.gemini/config/mcp_config.json` (global) / `.agents/mcp_config.json` (workspace):
 
 ```json
 {
   "mcpServers": {
-    "hitman": {
-      "command": "npx",
-      "args": ["-y", "mcp-remote", "http://127.0.0.1:8765/mcp"]
-    }
+    "hitman": { "serverUrl": "http://127.0.0.1:8765/mcp" }
   }
 }
 ```
-
-### Cursor
-
-`~/.cursor/mcp.json` (global) or `.cursor/mcp.json` (project):
-
-```json
-{
-  "mcpServers": {
-    "hitman": { "url": "http://127.0.0.1:8765/mcp" }
-  }
-}
-```
-
-### VS Code / GitHub Copilot ([docs](https://code.visualstudio.com/docs/agents/reference/mcp-configuration))
-
-`~/.copilot/mcp-config.json` (or `$COPILOT_HOME/mcp-config.json` / workspace `.mcp.json`):
-
-```json
-{
-  "mcpServers": {
-    "hitman": { "type": "http", "url": "http://127.0.0.1:8765/mcp", "tools": ["*"] }
-  }
-}
-```
-
-Legacy `.vscode/mcp.json` uses the root key `"servers"` with the same `{ "type": "http", "url": "..." }` entry.
 
 ### Other clients
 
 | Client | Config | Entry |
 | --- | --- | --- |
-| [Antigravity](https://antigravity.google/docs/mcp) | `~/.gemini/config/mcp_config.json` (global) or `.agents/mcp_config.json` (workspace) → `mcpServers` | `{ "serverUrl": "http://127.0.0.1:8765/mcp" }` (or `agy mcp add hitman http://127.0.0.1:8765/mcp`) |
+| [Claude Desktop](https://www.npmjs.com/package/mcp-remote) | `claude_desktop_config.json` (`%APPDATA%\Claude\` on Windows) → `mcpServers` | `{ "command": "npx", "args": ["-y", "mcp-remote", "http://127.0.0.1:8765/mcp"] }` — cloud connectors cannot reach `localhost`, so bridge it with `mcp-remote` ([Node.js](https://nodejs.org/) 18+); restart Claude Desktop |
+| [Cursor](https://docs.cursor.com/) | `~/.cursor/mcp.json` (global) or `.cursor/mcp.json` (project) → `mcpServers` | `{ "url": "http://127.0.0.1:8765/mcp" }` |
+| [VS Code / GitHub Copilot](https://code.visualstudio.com/docs/agents/reference/mcp-configuration) | `~/.copilot/mcp-config.json` (or `$COPILOT_HOME/mcp-config.json` / workspace `.mcp.json`) → `mcpServers` | `{ "type": "http", "url": "http://127.0.0.1:8765/mcp", "tools": ["*"] }` — legacy `.vscode/mcp.json` uses root key `"servers"` with the same entry |
 | [Windsurf / Devin](https://docs.windsurf.com/) | `mcp_config.json` → `mcpServers` | `{ "url": "http://127.0.0.1:8765/mcp" }` (older builds: `"serverUrl"`) |
 | [Cline](https://docs.cline.bot/mcp/mcp-overview) | `cline_mcp_settings.json` → `mcpServers` | `{ "type": "streamableHttp", "url": "http://127.0.0.1:8765/mcp", "disabled": false, "autoApprove": [] }` |
 | [Roo Code](https://docs.roocode.com/features/mcp/using-mcp-in-roo) | `mcp_settings.json` or `.roo/mcp.json` | `{ "type": "streamable-http", "url": "http://127.0.0.1:8765/mcp" }` |
