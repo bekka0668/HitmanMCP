@@ -24,7 +24,7 @@
 #include <ctime>
 
 namespace {
-    constexpr const char* c_ModVersion = "0.7.0";
+    constexpr const char* c_ModVersion = "0.7.1";
     constexpr int64_t c_DefaultPort = 8765;
     constexpr auto c_ToolCallTimeout = std::chrono::milliseconds(10000);
 
@@ -124,7 +124,8 @@ void HitmanMCP::Init() {
 
     // Auto-holster illegal items (red "Illegal Item" HUD badge) when they are just being
     // carried around (idle/walking); never while aiming, shooting or running a custom sequence.
-    m_AutoHolsterIllegal = GetSettingBool("general", "auto_holster_illegal", true);
+    // Opt-in only: OFF by default so a gun/item in hand is never put away behind your back.
+    m_AutoHolsterIllegal = GetSettingBool("general", "auto_holster_illegal", false);
     GameplayTools::SetAutoHolsterIllegal(m_AutoHolsterIllegal);
 
     // Optional separate "MCP Requests" overlay window (live request feed for demos).

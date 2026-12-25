@@ -62,8 +62,9 @@ these rules in the MCP `initialize` instructions and exposes the full text via `
   (`Enter`) and, if that is not a gun, cycles through the slots (`Tab` -> `Right` -> `Enter`)
   until a firearm is in hand. Right-click alone only zooms while the gun is holstered, so
   always use `shoot` / a `run_sequence` shoot step instead of tapping `RMB`/`LMB` yourself.
-  The result reports `rounds_fired` and `auto_equipped_weapon`. After the job ends an illegal
-  gun is holstered again automatically (`auto_holster_illegal`).
+  The result reports `rounds_fired` and `auto_equipped_weapon`. After the job ends the gun
+  stays in your hand by default (auto-holster is opt-in and off by default) - call
+  `holster_item` or press `H` to put it away.
 - **When to use the gun - your own judgment**: getting the gun out and shooting is a normal
   option, not a last resort. Use it when:
   - you are caught or compromised: HUD shows COMPROMISED / HUNTED / COMBAT, a guard is
@@ -133,13 +134,15 @@ these rules in the MCP `initialize` instructions and exposes the full text via `
   trespassed quickly.
 - If you do not need the item in hand right now, holster it: call `holster_item` (presses H) or
   press `H` yourself. Press `H` again to take it back out.
-- With `auto_holster_illegal = true` (default in `hitmanmcp.ini`) the mod automatically taps H
-  when an illegal item is in hand and you are only idle or walking. It does NOT holster while a
-  `shoot` / `aim_at` / `run_sequence` job is running, while a mouse/key input is held, or when
-  the game is not foreground. Set `auto_holster_illegal = false` to manage it manually.
-- After a `shoot` job finishes the weapon is holstered automatically after a short delay (or call
-  `holster_item`). To use it again just call `shoot` - it automatically takes the gun out again;
-  `H` also unholsters the last item when the hands are empty, but `shoot` is the reliable way.
+- Auto-holster is **OFF by default** (`auto_holster_illegal = false` in `hitmanmcp.ini`): the
+  mod never puts a gun or illegal item away on its own. If you enable `auto_holster_illegal = true`
+  it taps H when an illegal item is in hand while you are only idle or walking (never while a
+  `shoot` / `aim_at` / `run_sequence` job is running, a mouse/key input is held, or the game is
+  not foreground).
+- After a `shoot` job finishes the gun stays in your hand by default - call `holster_item` or
+  press `H` to put it away. To use it again just call `shoot` - it automatically takes the gun
+  out again if needed; `H` also unholsters the last item when the hands are empty, but `shoot`
+  is the reliable way.
 
 ## Items and interactions
 

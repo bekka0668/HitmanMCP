@@ -1312,9 +1312,10 @@ namespace {
         };
     }
 
-    // Auto-holster (ini: [general] auto_holster_illegal, default true): when an "Illegal Item"
-    // is in hand and not being used (not aiming/shooting/running a custom sequence), tap H.
-    std::atomic<bool> g_AutoHolsterIllegal{ true };
+    // Auto-holster (ini: [general] auto_holster_illegal, opt-in, default false): when an
+    // "Illegal Item" is in hand and not being used (not aiming/shooting/running a custom
+    // sequence), tap H. Disabled by default so the mod never puts away a held gun by itself.
+    std::atomic<bool> g_AutoHolsterIllegal{ false };
     uint64_t g_NextHandCheckMs = 0;
     uint64_t g_HolsterItemEntityId = 0;
     int g_HolsterAttempts = 0;
@@ -1364,7 +1365,7 @@ namespace {
         s_Result["holding_firearm"] = s_Held.m_HasItem && s_Held.m_IsFirearm;
         s_Result["auto_holster_illegal"] = g_AutoHolsterIllegal.load(std::memory_order_relaxed);
         if (s_Held.m_HasItem && s_Held.m_Illegal) {
-            s_Result["hint"] = "You are holding an ILLEGAL item (red HUD badge). If you do not need it in hand right now, holster it with holster_item or press H - holding it visibly can get you spotted/trespassed. With auto_holster_illegal=true the mod also holsters illegal items automatically when idle or walking (not while aiming/shooting/run_sequence).";
+            s_Result["hint"] = "You are holding an ILLEGAL item (red HUD badge). If you do not need it in hand right now, holster it with holster_item or press H - holding it visibly can get you spotted/trespassed. If auto_holster_illegal=true is enabled in hitmanmcp.ini the mod also holsters illegal items automatically when idle or walking (not while aiming/shooting/run_sequence); it is off by default.";
         }
         else if (s_Held.m_HasItem) {
             s_Result["hint"] = "The item in hand is not illegal. Use holster_item (or press H) to put it away.";
@@ -1634,7 +1635,7 @@ namespace GameplayTools {
             },
             {
                 "name": "holster_item",
-                "description": "Put away (holster) the item currently in the player's hand by pressing H. Reports the item that was in hand. If nothing is held it returns ok with holstered:false. Illegal items (get_player_inventory.held_item.illegal / holding_illegal_item) should be holstered whenever you do not need them in hand. Requires HITMAN in the foreground (otherwise not_foreground). Note: with auto_holster_illegal=true (default) the mod also holsters illegal items automatically when idle/walking.",
+                "description": "Put away (holster) the item currently in the player's hand by pressing H. Reports the item that was in hand. If nothing is held it returns ok with holstered:false. Illegal items (get_player_inventory.held_item.illegal / holding_illegal_item) should be holstered whenever you do not need them in hand. Requires HITMAN in the foreground (otherwise not_foreground). Auto-holster is OFF by default (opt-in via auto_holster_illegal = true in hitmanmcp.ini).",
                 "inputSchema": {
                     "type": "object",
                     "properties": {},

@@ -10,8 +10,8 @@ namespace GameplayTools {
     void Tick(uint64_t p_NowMs);
     void Shutdown();
 
-    // ini [general] auto_holster_illegal (default true): automatically tap H to holster an
-    // illegal item that is in hand while idle/walking (never while aiming/shooting).
+    // ini [general] auto_holster_illegal (opt-in, default false): automatically tap H to
+    // holster an illegal item that is in hand while idle/walking (never while aiming/shooting).
     void SetAutoHolsterIllegal(bool p_Enable);
     bool IsAutoHolsterIllegal();
 

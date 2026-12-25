@@ -35,14 +35,14 @@ enabled = true
 request_window = true
 request_window_overlay = true
 steal_focus = false
-auto_holster_illegal = true
+auto_holster_illegal = false
 ```
 
 - `port` — change if `8765` is taken.
 - `request_window` — show the in-game **MCP Requests** feed window (default `true`).
 - `request_window_overlay` — keep that window as a dimmed overlay after closing the SDK overlay (default `true`).
 - `steal_focus` — let input tools bring HITMAN to the front automatically (default `false`; tools return `not_foreground` instead, and the agent can call `focus_game`).
-- `auto_holster_illegal` — automatically holster (tap `H`) an illegal item that is only being carried around while idle/walking (default `true`; never while aiming/shooting).
+- `auto_holster_illegal` — opt-in (default `false`): when `true`, automatically holsters (taps `H`) an illegal item that is only being carried around while idle/walking. Off by default so your gun never gets put away by itself.
 
 Log file: `Retail\mods\HitmanMCP.log`. A local [Peacock](https://thepeacockproject.org/) server or offline mode both work.
 
@@ -63,7 +63,7 @@ node Tools/mcp_client.mjs list
 node Tools/mcp_client.mjs call get_state
 ```
 
-Health check: `GET http://127.0.0.1:8765/health` → `{"status":"ok","version":"0.7.0",...}`
+Health check: `GET http://127.0.0.1:8765/health` → `{"status":"ok","version":"0.7.1",...}`
 
 ---
 
@@ -227,7 +227,7 @@ Quick tips for the agent:
 - Prefer `walk_to_xyz` over teleporting; it plans over the game's nav grid and works across floors/stairs. Targets that are not on the walkable floor (items on counters/tables/planks) snap to the nearest reachable nav node on your side (`snapped_to_node: true`, then press F to pick up); stuck walks back up + sidestep and re-plan automatically.
 - Automation tools start a job and return immediately — poll `get_action_status` until `done` or `failed`.
 - Before sneaking/subduing, check `get_area_intel` (trespassing/outfits) and `find_subdue_targets` / `subdue_actor` with `dry_run: true` (witnesses).
-- `get_player_inventory` shows the item in hand and whether it is an **illegal item** (red HUD badge) or a **firearm**. Illegal items are holstered automatically when idle/walking (`auto_holster_illegal`); use `holster_item` (H) at any time to put one away.
+- `get_player_inventory` shows the item in hand and whether it is an **illegal item** (red HUD badge) or a **firearm**. Items are never holstered automatically by default (`auto_holster_illegal = false`); use `holster_item` (H) at any time to put one away, or opt in with `auto_holster_illegal = true`.
 - `shoot` gets the gun out automatically when it is holstered (opens the inventory and equips/cycles to a firearm), aims and fires — right-click alone only zooms while holstered. The agent is told it may do this on its own judgment, e.g. when caught/compromised or when shooting is faster than subduing someone or killing the target.
 
 Full tool docs are built into the MCP `tools/list` descriptions and available in the [release notes](https://github.com/bekka0668/HitmanMCP/releases).

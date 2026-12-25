@@ -1077,8 +1077,8 @@ namespace {
             }
         }
 
-        // Stages 10-14: get the gun out before aiming. A holstered pistol (auto-holster puts it
-        // away after every shoot job) does NOT come out on right-click - RMB only zooms. So open
+        // Stages 10-14: get the gun out before aiming. A holstered pistol does NOT come out on
+        // right-click - RMB only zooms. So open
         // the inventory (Tab), equip the selected slot (Enter) and, if that is not a firearm,
         // cycle through the slots (Tab -> Right -> Enter) until a gun is in hand.
         if (p_State.m_Stage >= 10) {
@@ -1699,7 +1699,7 @@ namespace Automation {
             },
             {
                 "name": "shoot",
-                "description": "Start an automated shooting task using injected mouse input. If the player is not holding a firearm, the task first gets the gun out automatically: it opens the inventory (Tab), equips the selected slot (Enter) and, if that is not a firearm, cycles through the inventory slots (Tab -> Right -> Enter) until a firearm is in hand (right-click alone only zooms while the gun is holstered). It then optionally aims at a target (x/y/z, actor_id, or actor_name), holds right mouse to aim (use_aim=true), settles, and clicks the left mouse button for the requested number of rounds. Without a target it fires at the current crosshair. The result reports rounds_fired and auto_equipped_weapon. After the job ends an illegal gun is holstered again automatically (auto_holster_illegal). Returns a task id; poll get_action_status.",
+                "description": "Start an automated shooting task using injected mouse input. If the player is not holding a firearm, the task first gets the gun out automatically: it opens the inventory (Tab), equips the selected slot (Enter) and, if that is not a firearm, cycles through the inventory slots (Tab -> Right -> Enter) until a firearm is in hand (right-click alone only zooms while the gun is holstered). It then optionally aims at a target (x/y/z, actor_id, or actor_name), holds right mouse to aim (use_aim=true), settles, and clicks the left mouse button for the requested number of rounds. Without a target it fires at the current crosshair. The result reports rounds_fired and auto_equipped_weapon. After the job ends the gun stays in hand by default (auto_holster_illegal is opt-in and off by default); call holster_item or press H if you want it put away. Returns a task id; poll get_action_status.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {

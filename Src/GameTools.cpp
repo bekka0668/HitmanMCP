@@ -32,7 +32,7 @@
 #include <vector>
 
 namespace {
-    constexpr const char* c_ModVersion = "0.7.0";
+    constexpr const char* c_ModVersion = "0.7.1";
     constexpr float c_Rad2Deg = 57.29577951308232f;
     constexpr float c_Deg2Rad = 0.017453292519943295f;
 
