@@ -8,6 +8,25 @@ It runs an HTTP server on `127.0.0.1:8765` inside `HITMAN3.exe` and exposes tool
 
 ---
 
+## Download
+
+Grab the latest release from the [Releases page](https://github.com/bekka0668/HitmanMCP/releases/latest):
+
+| Asset | Where it goes |
+| --- | --- |
+| `HitmanMCP.dll` | `...\HITMAN 3\Retail\mods\HitmanMCP.dll` |
+| `hitmanmcp.ini` | `...\HITMAN 3\Retail\mods\hitmanmcp.ini` (optional; the defaults work) |
+
+Requires **ZHMModSDK 4.2.1** installed in `Retail\`, with `[hitmanmcp]` present/enabled in `Retail\mods.ini`. Restart the game after replacing the DLL (avoid hot-reloading it mid-mission from the ModSelector).
+
+### Release notes
+
+- **v0.3.2** — FreeCam-style persistent overlay: the **MCP Requests** window stays on screen (dimmed/non-interactive, game keeps input) after the SDK overlay/top bar is closed; new `request_window_overlay` ini setting (default `true`). 52 tools.
+- **v0.3.1** — Request feed polish: removed the extra toolbar button (top bar unchanged), removed the permanent bottom detail pane; the list fills the window and clicking a row toggles an inline detail block.
+- **v0.3.0** — Added the optional separate **MCP Requests** overlay window with a live thread-safe feed of all MCP/HTTP requests and responses (`RequestLog`), pathfinding tools (`walk_to_xyz`, `plan_path`, `nav_grid_info`) over the game's reasoning grid with non-blocking grid recovery, smooth per-frame camera turning, witness/isolation (`find_subdue_targets`, `subdue_actor` dry-run + Q-mash) and area/disguise intel (`get_area_intel`).
+
+---
+
 ## Installed in your game
 
 | Item | Path |
