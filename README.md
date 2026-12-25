@@ -63,7 +63,7 @@ node Tools/mcp_client.mjs list
 node Tools/mcp_client.mjs call get_state
 ```
 
-Health check: `GET http://127.0.0.1:8765/health` → `{"status":"ok","version":"0.5.0",...}`
+Health check: `GET http://127.0.0.1:8765/health` → `{"status":"ok","version":"0.5.1",...}`
 
 ---
 

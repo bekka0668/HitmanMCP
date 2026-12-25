@@ -15,6 +15,7 @@
 #include <Glacier/ZContentKitManager.h>
 #include <Glacier/ZEntity.h>
 #include <Glacier/ZEntityManager.h>
+#include <Glacier/ZGameTime.h>
 #include <Glacier/ZHitman5.h>
 #include <Glacier/ZInventory.h>
 #include <Glacier/ZItem.h>
@@ -1412,7 +1413,11 @@ namespace GameplayTools {
             return;
         }
 
-        // Auto-holster illegal items that are merely being carried around.
+        // Auto-holster illegal items that are merely being carried around. Skip while the game
+        // is paused (popups/menus swallow H and would waste the retry attempts).
+        if (Globals::GameTimeManager != nullptr && Globals::GameTimeManager->m_bPaused) {
+            return;
+        }
         if (p_NowMs < g_NextHandCheckMs) {
             return;
         }
