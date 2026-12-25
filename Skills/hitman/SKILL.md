@@ -48,11 +48,32 @@ these rules in the MCP `initialize` instructions and exposes the full text via `
 ## Camera, aim and shooting
 
 - `aim_at` turns the camera smoothly toward a point or an actor (`actor_name`/`actor_id`,
-  `part` = `head`/`torso`/`center`/`feet`). Take a screenshot when precision matters.
-- `shoot` aims (RMB) and fires `rounds` times. Never spray into crowds or near civilians or
-  non-targets; one clean shot is better. Confirm with `get_actor` (hp/alive/dead/pacified).
-- Do not start firefights with guards: alarms and combat ruin stealth runs. Break line of
-  sight, leave the area, or reload/restart if needed.
+  `part` = `head`/`torso`/`center`/`feet`). It only turns the camera; it does not draw a
+  weapon. Take a screenshot when precision matters.
+- `shoot` aims (holds RMB) and fires `rounds` times - and it gets the gun out for you if
+  needed: when no firearm is in hand it opens the inventory (`Tab`), equips the selected slot
+  (`Enter`) and, if that is not a gun, cycles through the slots (`Tab` -> `Right` -> `Enter`)
+  until a firearm is in hand. Right-click alone only zooms while the gun is holstered, so
+  always use `shoot` / a `run_sequence` shoot step instead of tapping `RMB`/`LMB` yourself.
+  The result reports `rounds_fired` and `auto_equipped_weapon`. After the job ends an illegal
+  gun is holstered again automatically (`auto_holster_illegal`).
+- **When to use the gun - your own judgment**: getting the gun out and shooting is a normal
+  option, not a last resort. Use it when:
+  - you are caught or compromised: HUD shows COMPROMISED / HUNTED / COMBAT, a guard is
+    confronting, arresting or attacking you, or an escort is about to end the run - draw and
+    shoot the threats (guards first) if shooting is faster or safer than talking/running;
+  - shooting is faster than a quiet approach: you need a disguise quickly and the NPC is in
+    the open, guards block the route, or the target is right in front of you and a direct kill
+    is acceptable (no Silent Assassin requirement, or the run has already gone loud);
+  - you need to fight your way out of an alerted group.
+- Do NOT go loud when the user asked for Silent Assassin / no-kill / pure stealth and you are
+  not caught: prefer accidents, poison, stealth kills or isolated shots. If an SA run is
+  already blown, the gun is fine to finish or escape.
+- Gunshots are loud: expect COMBAT, guards converging and civilians fleeing. Keep shooting the
+  threats until safe, take cover, or leave. `cancel_action` stops a running shoot task.
+- Never spray into crowds or near non-targets unless going loud is the plan; one clean shot
+  (head for a quick kill, torso for a bigger target) is better. Confirm with `get_actor`
+  (hp/alive/dead/pacified).
 
 ## Outfits, restricted areas and witnesses
 
@@ -97,8 +118,9 @@ these rules in the MCP `initialize` instructions and exposes the full text via `
 ## Holding items, illegal items and holstering
 
 - `get_player_inventory` reports `held_item` (item currently in hand: title, item type, `illegal`,
-  `holdable`) or `null`, plus `holding_illegal_item` and `auto_holster_illegal`. `list_items`
-  reports `illegal` for every item.
+  `holdable`, `firearm`) or `null`, plus `holding_illegal_item`, `holding_firearm` and
+  `auto_holster_illegal`. `list_items` reports `illegal`, `holdable` and `firearm` for every
+  item.
 - `illegal: true` is the game's red **ILLEGAL ITEM** HUD badge (e.g. ICA Remote Explosive,
   Flash Grenade, pistols). Walking around with an illegal item in hand gets you spotted or
   trespassed quickly.
@@ -109,7 +131,8 @@ these rules in the MCP `initialize` instructions and exposes the full text via `
   `shoot` / `aim_at` / `run_sequence` job is running, while a mouse/key input is held, or when
   the game is not foreground. Set `auto_holster_illegal = false` to manage it manually.
 - After a `shoot` job finishes the weapon is holstered automatically after a short delay (or call
-  `holster_item`).
+  `holster_item`). To use it again just call `shoot` - it automatically takes the gun out again;
+  `H` also unholsters the last item when the hands are empty, but `shoot` is the reliable way.
 
 ## Items and interactions
 

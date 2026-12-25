@@ -1,5 +1,6 @@
 #include "Automation.h"
 
+#include "GameplayTools.h"
 #include "InputTools.h"
 #include "Log.h"
 #include "Pathfinding.h"
@@ -172,6 +173,7 @@ namespace {
         bool m_StrafeDown = false;
         bool m_LmbDown = false;
         bool m_RmbDown = false;
+        bool m_AutoEquipped = false;
         int m_RoundsDone = 0;
         int m_ForegroundFails = 0;
         // Pathfinding waypoints for walk_xyz (computed on the game thread when the step starts).
@@ -942,10 +944,14 @@ namespace {
 
     TickResult TickShoot(Step& p_Step, StepState& p_State, const uint64_t p_Now) {
         if (p_State.m_Stage == 0) {
-            p_State.m_Stage = 1;
+            p_State.m_Stage = 10; // first make sure a firearm is actually in hand
             p_State.m_DeadlineAt = p_Now + static_cast<uint64_t>(p_Step.m_TimeoutMs);
+            p_State.m_AutoEquipped = false;
+            p_State.m_StuckTries = 0;
         }
-        if (IsPaused()) {
+        // Stages 11-14 intentionally open the inventory UI (Tab), which pauses the game while it
+        // is open; only treat a paused game as an error outside those auto-draw stages.
+        if (IsPaused() && p_State.m_Stage < 10) {
             return Fail("The game is paused; unpause it with set_paused(false) before shooting.");
         }
         if (!InputTools::EnsureForeground(true)) {
@@ -965,6 +971,74 @@ namespace {
             // A target without aiming still needs its coordinates for the aim stage.
             if (!ResolveTarget(p_Step.m_Target, s_Target)) {
                 return Fail("Shoot target actor was not found (it may have despawned or died).");
+            }
+        }
+
+        // Stages 10-14: get the gun out before aiming. A holstered pistol (auto-holster puts it
+        // away after every shoot job) does NOT come out on right-click - RMB only zooms. So open
+        // the inventory (Tab), equip the selected slot (Enter) and, if that is not a firearm,
+        // cycle through the slots (Tab -> Right -> Enter) until a gun is in hand.
+        if (p_State.m_Stage >= 10) {
+            switch (p_State.m_Stage) {
+                case 10: {
+                    if (GameplayTools::IsHoldingFirearm()) {
+                        p_State.m_Stage = 1;
+                        p_State.m_Phase = 0;
+                        return Running();
+                    }
+                    if (IsPaused()) {
+                        return Fail("The game is paused; unpause it with set_paused(false) before shooting.");
+                    }
+                    p_State.m_DeadlineAt += 25000; // inventory equipping/cycling needs a few seconds
+                    p_State.m_AutoEquipped = true;
+                    p_State.m_StuckTries = 0;
+                    InputTools::InjectKeyTap("tab", 100, true);
+                    p_State.m_PhaseAt = p_Now;
+                    p_State.m_Stage = 11;
+                    return Running();
+                }
+                case 11: {
+                    if (p_Now - p_State.m_PhaseAt >= 750) {
+                        InputTools::InjectKeyTap("enter", 100, true);
+                        p_State.m_PhaseAt = p_Now;
+                        p_State.m_Stage = 12;
+                    }
+                    return Running();
+                }
+                case 12: {
+                    if (p_Now - p_State.m_PhaseAt >= 1050) {
+                        if (GameplayTools::IsHoldingFirearm()) {
+                            p_State.m_Stage = 1;
+                            p_State.m_Phase = 0;
+                            return Running();
+                        }
+                        if (p_State.m_StuckTries >= 12) {
+                            return Fail("Could not draw a firearm: no gun was found in hand after equipping the selected inventory slot and cycling through the whole inventory. The player may have no firearm in inventory.");
+                        }
+                        ++p_State.m_StuckTries;
+                        InputTools::InjectKeyTap("tab", 100, true);
+                        p_State.m_PhaseAt = p_Now;
+                        p_State.m_Stage = 13;
+                    }
+                    return Running();
+                }
+                case 13: {
+                    if (p_Now - p_State.m_PhaseAt >= 750) {
+                        InputTools::InjectKeyTap("right", 100, true);
+                        p_State.m_PhaseAt = p_Now;
+                        p_State.m_Stage = 14;
+                    }
+                    return Running();
+                }
+                case 14: {
+                    if (p_Now - p_State.m_PhaseAt >= 350) {
+                        InputTools::InjectKeyTap("enter", 100, true);
+                        p_State.m_PhaseAt = p_Now;
+                        p_State.m_Stage = 12;
+                    }
+                    return Running();
+                }
+                default: break;
             }
         }
 
@@ -1035,7 +1109,8 @@ namespace {
                         { "rounds_fired", p_State.m_RoundsDone },
                         { "rounds_requested", p_Step.m_Rounds },
                         { "used_aim", p_Step.m_UseAim },
-                        { "had_target", s_HasTarget }
+                        { "had_target", s_HasTarget },
+                        { "auto_equipped_weapon", p_State.m_AutoEquipped }
                     });
                 }
                 if (p_State.m_LmbDown) {
@@ -1521,7 +1596,7 @@ namespace Automation {
             },
             {
                 "name": "shoot",
-                "description": "Start an automated shooting task using injected mouse input. Optionally aims at a target first (x/y/z, actor_id, or actor_name), holds right mouse to aim (use_aim=true), settles, then clicks the left mouse button for the requested number of rounds. Without a target it fires at the current crosshair. Make sure the weapon is drawn (aiming usually draws it). Returns a task id; poll get_action_status.",
+                "description": "Start an automated shooting task using injected mouse input. If the player is not holding a firearm, the task first gets the gun out automatically: it opens the inventory (Tab), equips the selected slot (Enter) and, if that is not a firearm, cycles through the inventory slots (Tab -> Right -> Enter) until a firearm is in hand (right-click alone only zooms while the gun is holstered). It then optionally aims at a target (x/y/z, actor_id, or actor_name), holds right mouse to aim (use_aim=true), settles, and clicks the left mouse button for the requested number of rounds. Without a target it fires at the current crosshair. The result reports rounds_fired and auto_equipped_weapon. After the job ends an illegal gun is holstered again automatically (auto_holster_illegal). Returns a task id; poll get_action_status.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -1542,7 +1617,7 @@ namespace Automation {
             },
             {
                 "name": "run_sequence",
-                "description": "Start an asynchronous sequence of input/automation steps executed in order on the game thread. Step types: key {key, action?=press|down|up, hold_ms?}, mousemove {dx,dy} or {x,y absolute client}, mousebutton {button?, action?=click|down|up, hold_ms?, x?,y?}, mousewheel {delta}, wait {ms}, walk_xyz {x,y,z,tolerance?,run?,timeout_ms?} (reasoning-grid pathfinding, preferred), walk_to {x,y,z?,tolerance?,run?,timeout_ms?,teleport_if_stuck?} (straight line), aim_at {target...,tolerance_deg?,timeout_ms?}, shoot {target?,use_aim?,rounds?,hold_ms?,gap_ms?,aim_ms?,timeout_ms?}. This is the best way to combine movement, interaction keys, disguise, subdue and shooting into one macro. Poll get_action_status for progress/results.",
+                "description": "Start an asynchronous sequence of input/automation steps executed in order on the game thread. Step types: key {key, action?=press|down|up, hold_ms?}, mousemove {dx,dy} or {x,y absolute client}, mousebutton {button?, action?=click|down|up, hold_ms?, x?,y?}, mousewheel {delta}, wait {ms}, walk_xyz {x,y,z,tolerance?,run?,timeout_ms?} (reasoning-grid pathfinding, preferred), walk_to {x,y,z?,tolerance?,run?,timeout_ms?,teleport_if_stuck?} (straight line), aim_at {target...,tolerance_deg?,timeout_ms?}, shoot {target?,use_aim?,rounds?,hold_ms?,gap_ms?,aim_ms?,timeout_ms?} (a shoot step auto-draws a holstered firearm first, same as the shoot tool). This is the best way to combine movement, interaction keys, disguise, subdue and shooting into one macro. Poll get_action_status for progress/results.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {

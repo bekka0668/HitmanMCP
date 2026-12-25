@@ -63,7 +63,7 @@ node Tools/mcp_client.mjs list
 node Tools/mcp_client.mjs call get_state
 ```
 
-Health check: `GET http://127.0.0.1:8765/health` → `{"status":"ok","version":"0.5.1",...}`
+Health check: `GET http://127.0.0.1:8765/health` → `{"status":"ok","version":"0.6.0",...}`
 
 ---
 
@@ -227,7 +227,8 @@ Quick tips for the agent:
 - Prefer `walk_to_xyz` over teleporting; it plans over the game's nav grid and works across floors/stairs.
 - Automation tools start a job and return immediately — poll `get_action_status` until `done` or `failed`.
 - Before sneaking/subduing, check `get_area_intel` (trespassing/outfits) and `find_subdue_targets` / `subdue_actor` with `dry_run: true` (witnesses).
-- `get_player_inventory` shows the item in hand and whether it is an **illegal item** (red HUD badge). Illegal items are holstered automatically when idle/walking (`auto_holster_illegal`); use `holster_item` (H) at any time to put one away.
+- `get_player_inventory` shows the item in hand and whether it is an **illegal item** (red HUD badge) or a **firearm**. Illegal items are holstered automatically when idle/walking (`auto_holster_illegal`); use `holster_item` (H) at any time to put one away.
+- `shoot` gets the gun out automatically when it is holstered (opens the inventory and equips/cycles to a firearm), aims and fires — right-click alone only zooms while holstered. The agent is told it may do this on its own judgment, e.g. when caught/compromised or when shooting is faster than subduing someone or killing the target.
 
 Full tool docs are built into the MCP `tools/list` descriptions and available in the [release notes](https://github.com/bekka0668/HitmanMCP/releases).
 

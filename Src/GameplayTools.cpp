@@ -1027,6 +1027,7 @@ namespace {
             std::string s_ItemId;
             bool s_Illegal = false;
             bool s_Holdable = false;
+            const bool s_Firearm = s_Ref.QueryInterface<IFirearm>() != nullptr || s_Ref.QueryInterface<IItemWeapon>() != nullptr;
             if (const ZItemConfigDescriptor* s_Desc = s_Item->m_pItemConfigDescriptor) {
                 s_Title = ToStd(s_Desc->m_sTitle);
                 s_ItemId = GuidToString(s_Desc->m_ItemID);
@@ -1058,7 +1059,8 @@ namespace {
                 { "item_id", s_ItemId },
                 { "has_owner", static_cast<bool>(s_Item->m_pOwner) },
                 { "illegal", s_Illegal },
-                { "holdable", s_Holdable }
+                { "holdable", s_Holdable },
+                { "firearm", s_Firearm }
             };
             if (s_HasPosition) {
                 s_Json["position"] = Vec3Json(s_Position);
@@ -1226,6 +1228,7 @@ namespace {
     struct HeldItemState {
         bool m_FoundController = false;
         bool m_HasItem = false;
+        bool m_IsFirearm = false;
         uint64_t m_EntityId = 0;
         std::string m_Title;
         std::string m_ItemId;
@@ -1283,6 +1286,7 @@ namespace {
         }
         s_Out.m_HasItem = true;
         s_Out.m_EntityId = GetEntityId(s_Ref);
+        s_Out.m_IsFirearm = s_Ref.QueryInterface<IFirearm>() != nullptr || s_Ref.QueryInterface<IItemWeapon>() != nullptr;
         if (const ZItemConfigDescriptor* s_Desc = s_Item->m_pItemConfigDescriptor) {
             s_Out.m_Title = ToStd(s_Desc->m_sTitle);
             s_Out.m_ItemId = GuidToString(s_Desc->m_ItemID);
@@ -1303,7 +1307,8 @@ namespace {
             { "item_id", p_State.m_ItemId },
             { "item_type", p_State.m_ItemType },
             { "illegal", p_State.m_Illegal },
-            { "holdable", p_State.m_Holdable }
+            { "holdable", p_State.m_Holdable },
+            { "firearm", p_State.m_IsFirearm }
         };
     }
 
@@ -1356,6 +1361,7 @@ namespace {
         const HeldItemState s_Held = ReadHeldItem();
         s_Result["held_item"] = HeldItemJson(s_Held);
         s_Result["holding_illegal_item"] = s_Held.m_HasItem && s_Held.m_Illegal;
+        s_Result["holding_firearm"] = s_Held.m_HasItem && s_Held.m_IsFirearm;
         s_Result["auto_holster_illegal"] = g_AutoHolsterIllegal.load(std::memory_order_relaxed);
         if (s_Held.m_HasItem && s_Held.m_Illegal) {
             s_Result["hint"] = "You are holding an ILLEGAL item (red HUD badge). If you do not need it in hand right now, holster it with holster_item or press H - holding it visibly can get you spotted/trespassed. With auto_holster_illegal=true the mod also holsters illegal items automatically when idle or walking (not while aiming/shooting/run_sequence).";
@@ -1387,6 +1393,15 @@ namespace {
 }
 
 namespace GameplayTools {
+    bool IsHoldingFirearm() {
+        const HeldItemState s_Held = ReadHeldItem();
+        return s_Held.m_HasItem && s_Held.m_IsFirearm;
+    }
+
+    bool HasItemInHand() {
+        return ReadHeldItem().m_HasItem;
+    }
+
     void SetAutoHolsterIllegal(const bool p_Enable) {
         g_AutoHolsterIllegal.store(p_Enable, std::memory_order_relaxed);
     }
@@ -1584,7 +1599,7 @@ namespace GameplayTools {
             },
             {
                 "name": "list_items",
-                "description": "List item entities (ZHM5Item) in the current scene with their display title, repository item id, position and distance to the player, nearest first. Each item also reports 'illegal' (it shows the red Illegal Item HUD badge when held visibly) and 'holdable' (can be held in hand). Filter by 'query' substring on title/item id and 'max_distance' metres. Useful for locating weapons, keys, tools, disguises and objective items to walk to and pick up.",
+                "description": "List item entities (ZHM5Item) in the current scene with their display title, repository item id, position and distance to the player, nearest first. Each item also reports 'illegal' (it shows the red Illegal Item HUD badge when held visibly), 'holdable' (can be held in hand) and 'firearm' (it is a gun usable with shoot). Filter by 'query' substring on title/item id and 'max_distance' metres. Useful for locating weapons, keys, tools, disguises and objective items to walk to and pick up.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -1610,7 +1625,7 @@ namespace GameplayTools {
             },
             {
                 "name": "get_player_inventory",
-                "description": "Get the local player's outfit/disguise (id, common name, title, kit id, charset, variation), health, and the item currently in hand: held_item {id, title, item_id, item_type, illegal, holdable} or null, plus holding_illegal_item and auto_holster_illegal. 'illegal' is the game's red Illegal Item HUD flag (e.g. ICA Remote Explosive, Flash Grenade, pistols): holding such an item visibly can get you spotted/trespassed, so holster it with holster_item (or H) when not needed. World items/actions are available through list_items and list_actions.",
+                "description": "Get the local player's outfit/disguise (id, common name, title, kit id, charset, variation), health, and the item currently in hand: held_item {id, title, item_id, item_type, illegal, holdable, firearm} or null, plus holding_illegal_item, holding_firearm and auto_holster_illegal. 'illegal' is the game's red Illegal Item HUD flag (e.g. ICA Remote Explosive, Flash Grenade, pistols): holding such an item visibly can get you spotted/trespassed, so holster it with holster_item (or H) when not needed. World items/actions are available through list_items and list_actions.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {},

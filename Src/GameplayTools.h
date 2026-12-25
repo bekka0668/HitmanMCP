@@ -14,4 +14,9 @@ namespace GameplayTools {
     // illegal item that is in hand while idle/walking (never while aiming/shooting).
     void SetAutoHolsterIllegal(bool p_Enable);
     bool IsAutoHolsterIllegal();
+
+    // Hands state helpers (used by the automation module to auto-draw a firearm before
+    // shooting). IsHoldingFirearm() is true while a ZHM5ItemWeapon/IFirearm is in hand.
+    bool IsHoldingFirearm();
+    bool HasItemInHand();
 }
