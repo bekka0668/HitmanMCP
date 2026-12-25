@@ -8,6 +8,8 @@ It lets an AI agent observe and play the local single-player game: input injecti
 
 ---
 
+also on [nexus mods](https://www.nexusmods.com/hitman3/mods/1768)
+
 ## Download & install
 
 1. Install [ZHMModSDK 4.2.1](https://github.com/OrfeasZ/ZHMModSDK/releases) into your HITMAN 3 `Retail` folder (extract the release so `Retail\ZHMModSDK.dll` and `Retail\mods\` exist).
