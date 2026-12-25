@@ -20,7 +20,7 @@
 namespace {
     constexpr const char* c_ServerName = "hitman-mcp";
     constexpr const char* c_ServerTitle = "Hitman MCP";
-    constexpr const char* c_ServerVersion = "0.3.1";
+    constexpr const char* c_ServerVersion = "0.3.2";
     constexpr const char* c_DefaultProtocolVersion = "2025-03-26";
     constexpr size_t c_MaxHeaderBytes = 64 * 1024;
     constexpr size_t c_MaxBodyBytes = 16 * 1024 * 1024;

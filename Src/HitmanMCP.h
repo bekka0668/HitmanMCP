@@ -69,6 +69,7 @@ private:
 
     // "MCP Requests" overlay window state (optional; controlled by ini + menu buttons).
     bool m_ShowRequestWindow = true;
+    bool m_RequestWindowOverlay = true; // keep drawing the window when the SDK overlay is closed (FreeCam-style)
     bool m_RequestWindowAutoScroll = true;
     bool m_RequestWindowPause = false;
     bool m_RequestWindowHideNoise = true;

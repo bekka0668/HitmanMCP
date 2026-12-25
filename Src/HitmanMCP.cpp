@@ -22,7 +22,7 @@
 #include <ctime>
 
 namespace {
-    constexpr const char* c_ModVersion = "0.3.1";
+    constexpr const char* c_ModVersion = "0.3.2";
     constexpr int64_t c_DefaultPort = 8765;
     constexpr auto c_ToolCallTimeout = std::chrono::milliseconds(10000);
 
@@ -117,6 +117,9 @@ void HitmanMCP::Init() {
     m_Enabled = GetSettingBool("general", "enabled", true);
     // Optional separate "MCP Requests" overlay window (live request feed for demos).
     m_ShowRequestWindow = GetSettingBool("general", "request_window", true);
+    // When true (default) the window stays on screen (dimmed, game input unaffected) after
+    // the SDK overlay/top bar is closed, like the FreeCam mod's controls window.
+    m_RequestWindowOverlay = GetSettingBool("general", "request_window_overlay", true);
 
     const ZString s_HostSetting = GetSetting("general", "host", "127.0.0.1");
     m_Host = ToStd(s_HostSetting);
@@ -137,7 +140,8 @@ void HitmanMCP::Init() {
         "Settings: enabled=", m_Enabled ? "true" : "false",
         ", host=", m_Host,
         ", port=", static_cast<unsigned>(m_Port),
-        ", request_window=", m_ShowRequestWindow ? "true" : "false"
+        ", request_window=", m_ShowRequestWindow ? "true" : "false",
+        ", request_window_overlay=", m_RequestWindowOverlay ? "true" : "false"
     ));
 
     if (!m_Enabled) {
@@ -580,6 +584,13 @@ void HitmanMCP::DrawRequestWindow() {
 
 void HitmanMCP::OnDrawUI(const bool p_HasFocus) {
     if (!p_HasFocus) {
+        // SDK overlay is closed/unfocused (top bar hidden; game keeps input and the SDK
+        // draws ImGui dimmed at 30% alpha). Like the FreeCam mod's controls window, the
+        // MCP Requests feed stays on screen as a non-interactive transparent overlay so it
+        // can be shown on stream without the SDK menu. Disable with request_window_overlay=false.
+        if (m_ShowRequestWindow && m_RequestWindowOverlay) {
+            DrawRequestWindow();
+        }
         return;
     }
 
@@ -616,7 +627,9 @@ void HitmanMCP::OnDrawUI(const bool p_HasFocus) {
             ImGui::TextUnformatted("Health check: GET http://<host>:<port>/health");
             ImGui::TextUnformatted("Log file: Retail\\mods\\HitmanMCP.log");
             ImGui::Text("Frame update active: %s", m_FrameUpdateRegistered.load(std::memory_order_acquire) ? "yes" : "no");
-            ImGui::Text("Request overlay: %s", m_ShowRequestWindow ? "shown" : "hidden (ini: request_window)");
+            ImGui::Text("Request overlay: %s (stays visible when SDK overlay closes: %s)",
+                m_ShowRequestWindow ? "shown" : "hidden (ini: request_window)",
+                m_RequestWindowOverlay ? "yes" : "no (request_window_overlay)");
         }
 
         ImGui::PopFont();

@@ -12,7 +12,7 @@ It runs an HTTP server on `127.0.0.1:8765` inside `HITMAN3.exe` and exposes tool
 
 | Item | Path |
 | --- | --- |
-| Mod DLL (v0.3.1) | `C:\Program Files (x86)\Steam\steamapps\common\HITMAN 3\Retail\mods\HitmanMCP.dll` |
+| Mod DLL (v0.3.2) | `C:\Program Files (x86)\Steam\steamapps\common\HITMAN 3\Retail\mods\HitmanMCP.dll` |
 | Plugin settings | `C:\Program Files (x86)\Steam\steamapps\common\HITMAN 3\Retail\mods\hitmanmcp.ini` |
 | Loader config | `C:\Program Files (x86)\Steam\steamapps\common\HITMAN 3\Retail\mods.ini` (has `[hitmanmcp]`) |
 | Backup of original loader config | `Retail\mods.ini.backup-hitmanmcp-20261225-132831` |
@@ -29,9 +29,10 @@ host = 127.0.0.1
 port = 8765
 enabled = true
 request_window = true
+request_window_overlay = true
 ```
 
-The settings are read when the mod loads. Change them only if port `8765` conflicts with something else, then reload the mod or restart the game. `request_window` (default `true`) controls whether the optional **MCP Requests** overlay window opens automatically; you can also toggle it live from the checkbox in the `Hitman MCP` status window (no extra toolbar button is added; the top bar stays as it was).
+The settings are read when the mod loads. Change them only if port `8765` conflicts with something else, then reload the mod or restart the game. `request_window` (default `true`) controls whether the optional **MCP Requests** overlay window opens automatically; you can also toggle it live from the checkbox in the `Hitman MCP` status window (no extra toolbar button is added; the top bar stays as it was). `request_window_overlay` (default `true`) keeps that window on screen — dimmed to 30% alpha and non-interactive, with the game still receiving input — after the SDK overlay/top bar is closed, like the FreeCam mod's controls window; set it to `false` if you only want the feed while the SDK overlay is focused.
 
 > **Deploy tip:** do not hot-unload/reload the plugin from the ZHMModSDK ModSelector mid-mission; in testing that triggered a HITMAN stack-overflow crash. Restart the game after replacing `HitmanMCP.dll`.
 
@@ -83,7 +84,7 @@ You can also open the SDK overlay in-game (`F1` for focus, `F2` for visibility o
 
 ### MCP Requests overlay window (for demos / streaming)
 
-A separate, optional ImGui window titled **MCP Requests** opens with the SDK overlay (enabled by default via `request_window = true` in `hitmanmcp.ini`). It is designed to be placed on stream as a live "what is the AI doing?" overlay:
+A separate, optional ImGui window titled **MCP Requests** opens with the SDK overlay (enabled by default via `request_window = true` in `hitmanmcp.ini`). When you close the SDK window (toggle overlay focus off) the top bar disappears and this window **stays on screen as a dimmed transparent overlay** (FreeCam-style; controlled by `request_window_overlay = true`), so it can be captured in OBS or shown on stream without the SDK menu. Re-open the SDK overlay to interact with it again. It is designed as a live "what is the AI doing?" overlay:
 
 - Header: `LIVE`/`OFFLINE` badge, endpoint, running counters (`requests`, `tool calls`, `errors`).
 - Live scrolling feed (newest at the bottom, auto-scroll), newest 500 requests kept in a ring buffer:
@@ -271,7 +272,7 @@ This project is distributed under the **GNU General Public License v3.0** (see `
 
 Tested against HITMAN 3 `3.300.1.0` + installed ZHMModSDK `4.2.1` with Peacock running locally:
 
-- Plugin loads at startup; MCP HTTP/JSON-RPC server covered by an automated harness; `/health` reports version `0.3.1`; `tools/list` reports 52 tools.
+- Plugin loads at startup; MCP HTTP/JSON-RPC server covered by an automated harness; `/health` reports version `0.3.2`; `tools/list` reports 52 tools.
 - Core tools: `get_state`, `get_player`, `get_camera`, `get_actors`, `get_actor`, `get_time_scale`, `set_time_scale`, `set_paused`, `set_player_invincible`, `teleport_player` (position, yaw/pitch/roll round-trip, restore), `teleport_actor`, `world_to_screen`, `screen_to_world`.
 - Input/screen: `press_key enter` advanced the title screen and navigated menus; `mouse_button` selected the Guided Training tile and PLAY; `key_down/up w` moved the player (~2.5–2.8 m/s); `move_mouse dx=±50` changed camera yaw by ∓3.44° (≈0.0688°/count, +dx turns right, +dy looks down); `screenshot` returned PNG/JPEG metadata plus an inline `image` block and saved 2560x1440 captures.
 - Automation: `walk_to` walked to a target straight ahead and also completed a 145° turn onto a target behind, reaching within ~0.2–0.35 m in ~1.3–1.6 s; `aim_at` aligned to an actor's head within tolerance in ~0.16 s; `shoot` fired a round at a point target with RMB aim; `run_sequence` executed a 7-step walk/wait/aim/key sequence in ~2.8 s; `cancel_action` cancelled a walk, released keys and stopped the player.
