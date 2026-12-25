@@ -163,7 +163,7 @@ Legacy `.vscode/mcp.json` uses the root key `"servers"` with the same `{ "type":
 
 | Client | Config | Entry |
 | --- | --- | --- |
-| [Gemini CLI](https://github.com/google-gemini/gemini-cli) | `~/.gemini/settings.json` → `mcpServers` | `{ "url": "http://127.0.0.1:8765/mcp", "type": "http" }` (or `gemini mcp add --transport http hitman http://127.0.0.1:8765/mcp`) |
+| [Antigravity](https://antigravity.google/docs/mcp) | `~/.gemini/config/mcp_config.json` (global) or `.agents/mcp_config.json` (workspace) → `mcpServers` | `{ "serverUrl": "http://127.0.0.1:8765/mcp" }` (or `agy mcp add hitman http://127.0.0.1:8765/mcp`) |
 | [Windsurf / Devin](https://docs.windsurf.com/) | `mcp_config.json` → `mcpServers` | `{ "url": "http://127.0.0.1:8765/mcp" }` (older builds: `"serverUrl"`) |
 | [Cline](https://docs.cline.bot/mcp/mcp-overview) | `cline_mcp_settings.json` → `mcpServers` | `{ "type": "streamableHttp", "url": "http://127.0.0.1:8765/mcp", "disabled": false, "autoApprove": [] }` |
 | [Roo Code](https://docs.roocode.com/features/mcp/using-mcp-in-roo) | `mcp_settings.json` or `.roo/mcp.json` | `{ "type": "streamable-http", "url": "http://127.0.0.1:8765/mcp" }` |
