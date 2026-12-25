@@ -32,6 +32,13 @@ these rules in the MCP `initialize` instructions and exposes the full text via `
   handles obstacles, stairs and floors, never teleports. `z` selects the floor (decks differ by
   ~3 m); take z from `get_actors` / `list_items` / `get_player`. Result reports
   `snapped_to_node` if the spot was not walkable.
+  - Items on a counter, table or plank (e.g. the items at the start of Freeform Training) are
+    not on the walkable floor: pass the item's x/y/z from `list_items`; the walk stops at the
+    nearest reachable grid node on your side (`snapped_to_node: true`, `snap_reason`, `hint`)
+    and you are usually in pickup range - press `F`. Do not pass a floor z with the item's x/y
+    to climb onto the counter and never keep retrying the same target unchanged.
+  - Stuck handling: no movement / no progress for a few seconds -> backs up + sidesteps,
+    re-plans from the new position, retries up to 4 times, then fails with position/waypoint.
 - `plan_path {x, y, z}` previews the route; `nav_grid_info` shows grid status. If the grid is
   still being located after a load, retry shortly.
 - `walk_to` is straight-line only (short clear hops). `walk_path` takes manual waypoints.

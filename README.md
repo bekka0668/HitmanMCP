@@ -63,7 +63,7 @@ node Tools/mcp_client.mjs list
 node Tools/mcp_client.mjs call get_state
 ```
 
-Health check: `GET http://127.0.0.1:8765/health` → `{"status":"ok","version":"0.6.0",...}`
+Health check: `GET http://127.0.0.1:8765/health` → `{"status":"ok","version":"0.7.0",...}`
 
 ---
 
@@ -224,7 +224,7 @@ Quick tips for the agent:
 
 - Call `get_agent_guide` at the start of a session.
 - Call `get_state` first; `get_player` / `get_camera` / `get_actors` / `screenshot` to see the situation.
-- Prefer `walk_to_xyz` over teleporting; it plans over the game's nav grid and works across floors/stairs.
+- Prefer `walk_to_xyz` over teleporting; it plans over the game's nav grid and works across floors/stairs. Targets that are not on the walkable floor (items on counters/tables/planks) snap to the nearest reachable nav node on your side (`snapped_to_node: true`, then press F to pick up); stuck walks back up + sidestep and re-plan automatically.
 - Automation tools start a job and return immediately — poll `get_action_status` until `done` or `failed`.
 - Before sneaking/subduing, check `get_area_intel` (trespassing/outfits) and `find_subdue_targets` / `subdue_actor` with `dry_run: true` (witnesses).
 - `get_player_inventory` shows the item in hand and whether it is an **illegal item** (red HUD badge) or a **firearm**. Illegal items are holstered automatically when idle/walking (`auto_holster_illegal`); use `holster_item` (H) at any time to put one away.

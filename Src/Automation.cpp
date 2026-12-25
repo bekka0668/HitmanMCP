@@ -171,6 +171,17 @@ namespace {
         bool m_WDown = false;
         bool m_ShiftDown = false;
         bool m_StrafeDown = false;
+        bool m_BackDown = false;
+        // Best (smallest) distance reached toward the current steer waypoint and when it was
+        // last improved; used for progress-based stuck detection.
+        float m_BestDist = 1e9f;
+        uint64_t m_BestAt = 0;
+        int m_BestPathIndex = -1;
+        // Final "walk up to the edge" approach for targets that are not on the walkable floor
+        // (e.g. items on a counter/table/plank): stops when close enough, blocked, or on timeout.
+        uint64_t m_ApproachAt = 0;
+        float m_ApproachBestDist = 1e9f;
+        uint64_t m_ApproachBestAt = 0;
         bool m_LmbDown = false;
         bool m_RmbDown = false;
         bool m_AutoEquipped = false;
@@ -555,6 +566,10 @@ namespace {
             InputTools::InjectKey(p_State.m_StrafeDir > 0 ? "d" : "a", false);
             p_State.m_StrafeDown = false;
         }
+        if (p_State.m_BackDown) {
+            InputTools::InjectKey("s", false);
+            p_State.m_BackDown = false;
+        }
     }
 
     void ReleaseShootButtons(StepState& p_State) {
@@ -660,6 +675,12 @@ namespace {
             p_State.m_AnchorPos = s_Pos;
             p_State.m_AnchorAt = p_Now;
             p_State.m_NextStuckCheck = p_Now + 1200;
+            p_State.m_BestDist = 1e9f;
+            p_State.m_BestAt = p_Now;
+            p_State.m_BestPathIndex = -1;
+            p_State.m_ApproachAt = 0;
+            p_State.m_ApproachBestDist = 1e9f;
+            p_State.m_ApproachBestAt = p_Now;
         }
 
         if (IsPaused()) {
@@ -691,6 +712,12 @@ namespace {
                 p_State.m_AnchorPos = s_Position;
                 p_State.m_AnchorAt = p_Now;
                 p_State.m_NextStuckCheck = p_Now + 1200;
+                p_State.m_BestDist = 1e9f;
+                p_State.m_BestAt = p_Now;
+                p_State.m_BestPathIndex = -1;
+                p_State.m_ApproachAt = 0;
+                p_State.m_ApproachBestDist = 1e9f;
+                p_State.m_ApproachBestAt = p_Now;
             }
             // Advance past intermediate waypoints once we are close to them OR once they
             // are behind us relative to the direction of travel (so skipped/smoothed corners
@@ -746,14 +773,59 @@ namespace {
             s_IsFinalTarget = (p_State.m_PathIndex + 1 >= p_State.m_PathPoints.size());
         }
 
+        // Elevated/off-floor targets (e.g. an item on a counter/table/plank): after reaching the
+        // nearest reachable nav node, walk straight toward the target's X/Y at floor level for
+        // a short bounded approach so pickup/interact prompts show up - but stop as soon as we
+        // are close enough, the obstacle blocks us, or a short timeout elapses (never stuck).
+        bool s_Approaching = false;
+        if (p_Step.m_UsePathfinding && !p_State.m_PathPoints.empty()) {
+            const SVector3& s_Last = p_State.m_PathPoints.back();
+            const bool s_ElevatedTarget = std::abs(s_Last.z - p_Step.m_Tz) > 0.4f &&
+                std::hypot(s_Last.x - p_Step.m_Tx, s_Last.y - p_Step.m_Ty) <= 3.0f;
+            if (s_ElevatedTarget) {
+                const float s_ToNode = std::hypot(s_Last.x - s_Position.x, s_Last.y - s_Position.y);
+                const bool s_AtNode = p_State.m_ApproachAt != 0 || (s_IsFinalTarget && s_ToNode <= p_Step.m_Tolerance + 0.05f);
+                if (s_AtNode) {
+                    if (p_State.m_ApproachAt == 0) {
+                        p_State.m_ApproachAt = p_Now;
+                        p_State.m_ApproachBestDist = 1e9f;
+                        p_State.m_ApproachBestAt = p_Now;
+                    }
+                    s_Approaching = true;
+                    s_SteerTarget = SVector3(p_Step.m_Tx, p_Step.m_Ty, s_Last.z);
+                    s_IsFinalTarget = true;
+                }
+            }
+        }
+
         const float s_DxT = s_SteerTarget.x - s_Position.x;
         const float s_DyT = s_SteerTarget.y - s_Position.y;
         const float s_Dist2D = std::sqrt(s_DxT * s_DxT + s_DyT * s_DyT);
         const float s_Dz = p_Step.m_Tz - s_Position.z;
 
-        if (s_IsFinalTarget && s_Dist2D <= p_Step.m_Tolerance) {
+        // Progress toward the final destination (last path point, or the target for walk_to).
+        const SVector3 s_FinalDest = p_Step.m_UsePathfinding && !p_State.m_PathPoints.empty() && !s_Approaching ? p_State.m_PathPoints.back() : s_SteerTarget;
+        const float s_DistFinal = std::hypot(s_FinalDest.x - s_Position.x, s_FinalDest.y - s_Position.y);
+        if (s_DistFinal < p_State.m_BestDist - 0.15f) {
+            p_State.m_BestDist = s_DistFinal;
+            p_State.m_BestAt = p_Now;
+        }
+
+        bool s_ForceFinish = false;
+        if (s_Approaching) {
+            if (s_Dist2D < p_State.m_ApproachBestDist - 0.08f) {
+                p_State.m_ApproachBestDist = s_Dist2D;
+                p_State.m_ApproachBestAt = p_Now;
+            }
+            const bool s_ReachedClose = s_Dist2D <= 0.85f;
+            const bool s_Blocked = (p_Now - p_State.m_ApproachBestAt) >= 650;
+            const bool s_Tired = (p_Now - p_State.m_ApproachAt) >= 2000;
+            s_ForceFinish = s_ReachedClose || s_Blocked || s_Tired;
+        }
+
+        if (s_IsFinalTarget && (s_Dist2D <= p_Step.m_Tolerance || s_ForceFinish)) {
             ReleaseMoveKeys(p_State);
-            if (p_Step.m_HasZ && std::abs(s_Dz) > (std::max)(1.0f, p_Step.m_Tolerance * 2.0f)) {
+            if (!p_Step.m_UsePathfinding && p_Step.m_HasZ && std::abs(s_Dz) > (std::max)(1.0f, p_Step.m_Tolerance * 2.0f)) {
                 return Fail(
                     "Reached the target X/Y (" + std::to_string(s_Position.x) + ", " + std::to_string(s_Position.y) +
                     ") but Z differs by " + std::to_string(s_Dz) + " m from the requested " + std::to_string(p_Step.m_Tz) +
@@ -770,14 +842,28 @@ namespace {
             if (p_Step.m_UsePathfinding) {
                 const SVector3& s_LastPoint = p_State.m_PathPoints.back();
                 const float s_FinalToRequested = std::hypot(s_LastPoint.x - p_Step.m_Tx, s_LastPoint.y - p_Step.m_Ty);
+                const float s_FinalDzToRequested = std::abs(s_LastPoint.z - p_Step.m_Tz);
+                const bool s_Snapped = s_FinalToRequested > (std::max)(0.25f, p_Step.m_Tolerance * 1.5f) || s_FinalDzToRequested > 0.4f;
                 s_Done["pathfinding"] = true;
                 s_Done["path_waypoints"] = static_cast<int>(p_State.m_PathPoints.size());
                 s_Done["path_waypoint_index"] = static_cast<int>(p_State.m_PathIndex);
                 s_Done["path_plan_ms"] = p_State.m_PathGenerationMs;
-                // If the requested spot is not walkable, the path ends at the nearest grid node.
-                s_Done["snapped_to_node"] = s_FinalToRequested > (std::max)(0.25f, p_Step.m_Tolerance * 1.5f);
+                // If the requested spot is not on the walkable floor (e.g. an item on a counter/
+                // table/plank, or inside an obstacle), the path ends at the nearest reachable node.
+                s_Done["snapped_to_node"] = s_Snapped;
                 s_Done["distance_to_requested_xy"] = s_FinalToRequested;
                 s_Done["path_last_point"] = VecJson(s_LastPoint);
+                if (s_Approaching) {
+                    s_Done["final_approach"] = true;
+                    s_Done["standing_distance_xy"] = s_Dist2D;
+                }
+                if (s_Snapped) {
+                    s_Done["floor_z"] = s_LastPoint.z;
+                    s_Done["distance_to_requested_3d"] = std::sqrt(s_FinalToRequested * s_FinalToRequested + s_FinalDzToRequested * s_FinalDzToRequested);
+                    s_Done["snap_reason"] = s_FinalDzToRequested > 0.4f ? "target_not_on_walkable_floor" : "target_off_grid_or_in_obstacle";
+                    s_Done["hint"] = "The requested spot is not on the walkable nav floor (e.g. an item on a counter/table/plank, or inside an obstacle), so the walk stopped at the nearest reachable grid node ~" +
+                        std::to_string(s_FinalToRequested) + " m (horizontal) away. Press F if the pickup/interact prompt is showing, or aim_at/list_items for the exact spot.";
+                }
             }
             return Done(s_Done);
         }
@@ -796,13 +882,15 @@ namespace {
         if (p_State.m_UnstickFrames > 0) {
             --p_State.m_UnstickFrames;
             if (p_State.m_UnstickFrames == 0) {
-                if (p_State.m_StrafeDown) {
-                    InputTools::InjectKey(p_State.m_StrafeDir > 0 ? "d" : "a", false);
-                    p_State.m_StrafeDown = false;
-                }
+                ReleaseMoveKeys(p_State);
                 p_State.m_AnchorPos = s_Position;
                 p_State.m_AnchorAt = p_Now;
-                p_State.m_NextStuckCheck = p_Now + 1200;
+                p_State.m_NextStuckCheck = p_Now + 900;
+                p_State.m_BestDist = 1e9f;
+                p_State.m_BestAt = p_Now;
+                if (p_Step.m_UsePathfinding) {
+                    p_State.m_PathReady = false; // re-plan from the new position after stepping away
+                }
             }
             return Running();
         }
@@ -848,50 +936,65 @@ namespace {
             p_State.m_ShiftDown = false;
         }
 
-        if (p_Now >= p_State.m_NextStuckCheck) {
-            if (p_State.m_WDown) {
-                const float s_Moved = std::hypot(s_Position.x - p_State.m_AnchorPos.x, s_Position.y - p_State.m_AnchorPos.y);
-                if (s_Moved < 0.25f && s_Dist2D > p_Step.m_Tolerance + 0.5f) {
-                    ++p_State.m_StuckTries;
-                    if (p_Step.m_TeleportIfStuck && p_State.m_StuckTries >= 3) {
-                        ReleaseMoveKeys(p_State);
-                        if (!TeleportPlayerRaw(SVector3(p_Step.m_Tx, p_Step.m_Ty, p_Step.m_HasZ ? p_Step.m_Tz : s_Position.z))) {
-                            return Fail("Stuck and teleport fallback failed (no local player spatial).");
-                        }
-                        return Done({
-                            { "reached", true },
-                            { "teleported", true },
-                            { "stuck_attempts", p_State.m_StuckTries },
-                            { "position", VecJson(SVector3(p_Step.m_Tx, p_Step.m_Ty, p_Step.m_HasZ ? p_Step.m_Tz : s_Position.z)) }
-                        });
+        // Progress-based stuck detection, checked every 0.9 s:
+        //  - no actual displacement while W is held (pushing straight into an obstacle), or
+        //  - no gain in distance-to-destination for 3.5 s while barely moving (sliding along a
+        //    wall / oscillating around a corner).
+        const bool s_WantsToMove = !s_Approaching && p_State.m_WDown && s_Dist2D > p_Step.m_Tolerance + 0.05f && s_DistFinal > p_Step.m_Tolerance + 0.05f;
+        if (s_WantsToMove && p_Now >= p_State.m_NextStuckCheck) {
+            const float s_Moved = std::hypot(s_Position.x - p_State.m_AnchorPos.x, s_Position.y - p_State.m_AnchorPos.y);
+            bool s_Stuck = s_Moved < 0.15f;
+            if (!s_Stuck && (p_Now - p_State.m_BestAt) >= 3500 && s_Moved < 0.60f) {
+                s_Stuck = true;
+            }
+            if (s_Stuck) {
+                ++p_State.m_StuckTries;
+                if (p_Step.m_TeleportIfStuck && p_State.m_StuckTries >= 3) {
+                    ReleaseMoveKeys(p_State);
+                    if (!TeleportPlayerRaw(SVector3(p_Step.m_Tx, p_Step.m_Ty, p_Step.m_HasZ ? p_Step.m_Tz : s_Position.z))) {
+                        return Fail("Stuck and teleport fallback failed (no local player spatial).");
                     }
-                    if (p_State.m_StuckTries >= 4) {
-                        ReleaseMoveKeys(p_State);
-                        if (p_Step.m_UsePathfinding) {
-                            const SVector3& s_Waypoint = p_State.m_PathPoints[p_State.m_PathIndex];
-                            return Fail(
-                                "Stuck while pathfinding near waypoint " + std::to_string(p_State.m_PathIndex + 1) + "/" +
-                                std::to_string(p_State.m_PathPoints.size()) + " at (" + std::to_string(s_Waypoint.x) + ", " +
-                                std::to_string(s_Waypoint.y) + ", " + std::to_string(s_Waypoint.z) +
-                                "); a dynamic obstacle (NPC, closed door, car) may be blocking the grid path. "
-                                "Wait/move a little and retry, or walk_path with manual waypoints."
-                            );
-                        }
+                    return Done({
+                        { "reached", true },
+                        { "teleported", true },
+                        { "stuck_attempts", p_State.m_StuckTries },
+                        { "position", VecJson(SVector3(p_Step.m_Tx, p_Step.m_Ty, p_Step.m_HasZ ? p_Step.m_Tz : s_Position.z)) }
+                    });
+                }
+                if (p_State.m_StuckTries >= 4) {
+                    ReleaseMoveKeys(p_State);
+                    const std::string s_At = "(" + std::to_string(s_Position.x) + ", " + std::to_string(s_Position.y) + ", " + std::to_string(s_Position.z) + ")";
+                    if (p_Step.m_UsePathfinding && !p_State.m_PathPoints.empty()) {
+                        const SVector3& s_Waypoint = p_State.m_PathPoints[p_State.m_PathIndex];
                         return Fail(
-                            "Stuck while walking (no progress for several seconds; the path is probably blocked). "
-                            "Use walk_to_xyz (reasoning-grid pathfinding) or walk_path with intermediate waypoints."
+                            "Stuck at " + s_At + " while pathfinding near waypoint " + std::to_string(p_State.m_PathIndex + 1) + "/" +
+                            std::to_string(p_State.m_PathPoints.size()) + " at (" + std::to_string(s_Waypoint.x) + ", " +
+                            std::to_string(s_Waypoint.y) + ", " + std::to_string(s_Waypoint.z) + ") toward (" + std::to_string(p_Step.m_Tx) + ", " +
+                            std::to_string(p_Step.m_Ty) + ", " + std::to_string(p_Step.m_Tz) + "). Backing up and sidestepping was tried " +
+                            std::to_string(p_State.m_StuckTries) + " times. A dynamic obstacle (NPC, closed door, car) or an unreachable spot is blocking the way. "
+                            "Take a screenshot/get_player, wait or move aside, and pick a target on the open floor near the destination (elevated items on counters/tables are reached from the nearest walkable node)."
                         );
                     }
-                    ReleaseMoveKeys(p_State);
-                    p_State.m_StrafeDir = (p_State.m_StuckTries % 2 == 1) ? 1 : -1;
-                    InputTools::InjectKey(p_State.m_StrafeDir > 0 ? "d" : "a", true);
-                    p_State.m_StrafeDown = true;
-                    p_State.m_UnstickFrames = 36;
+                    return Fail(
+                        "Stuck at " + s_At + " while walking straight toward (" + std::to_string(p_Step.m_Tx) + ", " +
+                        std::to_string(p_Step.m_Ty) + ", " + std::to_string(p_Step.m_Tz) + "); the path is probably blocked. "
+                        "Use walk_to_xyz (reasoning-grid pathfinding) or walk_path with intermediate waypoints."
+                    );
                 }
+                ReleaseMoveKeys(p_State);
+                p_State.m_StrafeDir = (p_State.m_StuckTries % 2 == 1) ? 1 : -1;
+                // Back away and sidestep to slide off the obstacle/corner, then re-plan the path.
+                InputTools::InjectKey("s", true);
+                p_State.m_BackDown = true;
+                InputTools::InjectKey(p_State.m_StrafeDir > 0 ? "d" : "a", true);
+                p_State.m_StrafeDown = true;
+                p_State.m_UnstickFrames = 34 + (std::min)(p_State.m_StuckTries, 2) * 10;
+                p_State.m_BestDist = 1e9f;
+                p_State.m_BestAt = p_Now;
             }
             p_State.m_AnchorPos = s_Position;
             p_State.m_AnchorAt = p_Now;
-            p_State.m_NextStuckCheck = p_Now + 1200;
+            p_State.m_NextStuckCheck = p_Now + 900;
         }
 
         return Running();
@@ -1517,7 +1620,7 @@ namespace Automation {
             },
             {
                 "name": "walk_to_xyz",
-                "description": "PREFERRED walking tool. Starts an asynchronous pathfinding walk to an exact 3D coordinate (x, y, z) WITHOUT teleporting: it runs A* over the game's own reasoning-grid waypoint graph (the nav graph HITMAN AI uses), choosing start/target nodes on the matching floor (z selects the floor), so it routes around walls, cars, barriers and across stairs/floors automatically. The player follows the returned grid path leg by leg, steering smoothly with injected W/Shift and mouse movement, with stuck detection. Returns a task status immediately; poll get_action_status until done/failed. If the target spot is not walkable the path ends at the nearest reachable grid node (see snapped_to_node / distance_to_requested_xy in the result). Use plan_path first to preview the route, and walk_to (straight line) only for short unobstructed hops.",
+                "description": "PREFERRED walking tool. Starts an asynchronous pathfinding walk to a 3D coordinate (x, y, z) WITHOUT teleporting: it runs A* over the game's own reasoning-grid waypoint graph (the nav graph HITMAN AI uses), picking the reachable grid node within ~2 m of the target that has the shortest walkable path from the player (z selects the floor), so it routes around walls, cars, barriers and across stairs/floors automatically. The player follows the returned grid path leg by leg, steering smoothly with injected W/Shift and mouse movement. Targets that are NOT on the walkable floor - e.g. items lying on a counter, table or plank, or points inside geometry - are never walked into: the walk stops at the nearest reachable grid node on the player's side and the result reports snapped_to_node:true, snap_reason, distance_to_requested_xy, floor_z and a hint (you are then usually within pickup range - press F). Stuck detection is progress-based: if you stop moving or stop getting closer for a few seconds it backs up + sidesteps, re-plans the path from the new position, retries up to 4 times and then fails with the position/waypoint in the error. Returns a task status immediately; poll get_action_status until done/failed. Use plan_path first to preview the route, and walk_to (straight line) only for short unobstructed hops.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {

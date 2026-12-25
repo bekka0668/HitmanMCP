@@ -558,8 +558,6 @@ namespace Pathfinding {
         }
 
         SVector3 s_StartNodePos{};
-        SVector3 s_GoalNodePos{};
-        // Prefer nodes on the same floor (within 2.5 m); fall back to the closest node anywhere.
         int s_Start = FindNearestNodeImpl(s_Grid, p_From, 2.5f, &s_StartNodePos);
         if (s_Start < 0) {
             s_Start = FindNearestNodeImpl(s_Grid, p_From, 0.0f, &s_StartNodePos);
@@ -567,22 +565,23 @@ namespace Pathfinding {
         if (s_Start < 0) {
             return s_Fail("Could not find a reasoning-grid node near the start position.");
         }
-        int s_Goal = FindNearestNodeImpl(s_Grid, p_To, 2.5f, &s_GoalNodePos);
-        if (s_Goal < 0) {
-            s_Goal = FindNearestNodeImpl(s_Grid, p_To, 0.0f, &s_GoalNodePos);
-        }
-        if (s_Goal < 0) {
-            return s_Fail("Could not find a reasoning-grid node near the target position.");
-        }
 
-        if (std::fabs(s_GoalNodePos.z - p_To.z) > 1.6f) {
-            return s_Fail(
-                "Target (" + std::to_string(p_To.x) + ", " + std::to_string(p_To.y) + ", " + std::to_string(p_To.z) +
-                ") is on floor z=" + std::to_string(p_To.z) + " but the nearest walkable grid floor is z=" +
-                std::to_string(s_GoalNodePos.z) + " at (" + std::to_string(s_GoalNodePos.x) + ", " +
-                std::to_string(s_GoalNodePos.y) + "). Adjust x/y/z to a reachable floor."
-            );
-        }
+        // Goal = ANY walkable node within c_GoalRadius of the target on a compatible floor,
+        // whichever has the shortest walkable path from the player. This makes elevated /
+        // off-grid targets (items on a counter, plank or table) snap to the nearest REACHABLE
+        // node on the player's side instead of a node behind the counter or inside geometry.
+        constexpr float c_GoalRadius = 2.0f;
+        constexpr float c_GoalMaxDz = 1.6f;
+        auto s_IsGoalNode = [&](const int p_Node) -> bool {
+            if (p_Node < 0 || p_Node >= s_Count || !s_Valid[static_cast<size_t>(p_Node)]) {
+                return false;
+            }
+            const float4& s_Pos = s_Grid->GetNode(static_cast<unsigned short>(p_Node))->vPos;
+            if (std::fabs(s_Pos.z - p_To.z) > c_GoalMaxDz) {
+                return false;
+            }
+            return std::hypot(s_Pos.x - p_To.x, s_Pos.y - p_To.y) <= c_GoalRadius;
+        };
 
         std::vector<float> s_G(static_cast<size_t>(s_Count), c_Inf);
         std::vector<int> s_Came(static_cast<size_t>(s_Count), -1);
@@ -590,10 +589,13 @@ namespace Pathfinding {
 
         auto s_Heuristic = [&](const int p_Node) -> float {
             const float4& s_Pos = s_Grid->GetNode(static_cast<unsigned short>(p_Node))->vPos;
-            const float s_Dx = s_Pos.x - s_GoalNodePos.x;
-            const float s_Dy = s_Pos.y - s_GoalNodePos.y;
-            const float s_Dz = s_Pos.z - s_GoalNodePos.z;
-            return std::sqrt(s_Dx * s_Dx + s_Dy * s_Dy + s_Dz * s_Dz);
+            const float s_Dx = s_Pos.x - p_To.x;
+            const float s_Dy = s_Pos.y - p_To.y;
+            // Full horizontal distance to the target: A* then prefers the reachable goal
+            // candidate that minimizes walk cost + remaining distance, so it picks the node
+            // nearest the target on the player's side (slightly overestimates by at most
+            // c_GoalRadius, which is negligible on this small grid and gives better spots).
+            return std::sqrt(s_Dx * s_Dx + s_Dy * s_Dy);
         };
 
         using QueueEntry = std::pair<float, int>;
@@ -602,6 +604,7 @@ namespace Pathfinding {
         s_Open.push({ s_Heuristic(s_Start), s_Start });
 
         bool s_Found = false;
+        int s_Goal = -1;
         int s_Expanded = 0;
         while (!s_Open.empty()) {
             const auto [s_F, s_Current] = s_Open.top();
@@ -610,7 +613,8 @@ namespace Pathfinding {
                 continue;
             }
             s_Closed[static_cast<size_t>(s_Current)] = 1;
-            if (s_Current == s_Goal) {
+            if (s_IsGoalNode(s_Current)) {
+                s_Goal = s_Current;
                 s_Found = true;
                 break;
             }
@@ -637,14 +641,25 @@ namespace Pathfinding {
                 }
             }
         }
+
         if (!s_Found) {
+            SVector3 s_NearestNodePos{};
+            const int s_Nearest = FindNearestNodeImpl(s_Grid, p_To, 0.0f, &s_NearestNodePos);
+            std::string s_NearestText = "none";
+            if (s_Nearest >= 0) {
+                s_NearestText = "(" + std::to_string(s_NearestNodePos.x) + ", " + std::to_string(s_NearestNodePos.y) + ", " +
+                    std::to_string(s_NearestNodePos.z) + ")";
+            }
             return s_Fail(
-                "No walkable path exists from the player's grid node (nearest " + std::to_string(s_StartNodePos.x) + ", " +
-                std::to_string(s_StartNodePos.y) + ", " + std::to_string(s_StartNodePos.z) + ") to the target's grid node (nearest " +
-                std::to_string(s_GoalNodePos.x) + ", " + std::to_string(s_GoalNodePos.y) + ", " +
-                std::to_string(s_GoalNodePos.z) + "). They are probably in disconnected areas/floors."
+                "No reachable walkable grid node within " + std::to_string(static_cast<int>(c_GoalRadius)) + " m of (" +
+                std::to_string(p_To.x) + ", " + std::to_string(p_To.y) + ", " + std::to_string(p_To.z) +
+                "). The nearest grid node is at " + s_NearestText +
+                " (different floor, non-walkable surface such as a counter/table, inside geometry, or a disconnected area). "
+                "Pass a reachable floor position near the target."
             );
         }
+
+        const SVector3 s_GoalNodePos = ToVec(s_Grid->GetNode(static_cast<unsigned short>(s_Goal))->vPos);
 
         std::vector<int> s_NodePath;
         for (int s_At = s_Goal; s_At >= 0; s_At = s_Came[static_cast<size_t>(s_At)]) {
@@ -662,15 +677,24 @@ namespace Pathfinding {
 
         const SVector3 s_LastNode = p_Points.empty() ? s_StartNodePos : p_Points.back();
         const float s_FinalHorizontal = HorizontalDistance(s_LastNode, p_To);
-        if (s_FinalHorizontal <= 3.0f && std::fabs(s_LastNode.z - p_To.z) <= 1.6f) {
-            // Walk the last stretch from the grid node to the exact requested spot.
+        const float s_FinalDz = std::fabs(s_LastNode.z - p_To.z);
+        // Only walk the exact last stretch when the requested point is actually ON the walkable
+        // floor level near the grid (open floor). Elevated targets (items on counters/tables/
+        // planks) or points deep inside obstacles are NOT appended: the path ends at the
+        // reachable grid node and the walk reports snapped_to_node with the stand position.
+        const bool s_WalkExactTarget = s_FinalDz <= 0.4f && s_FinalHorizontal <= 2.0f;
+        if (s_WalkExactTarget) {
             if (s_FinalHorizontal > 0.05f) {
                 p_Points.push_back(p_To);
             }
         }
-        // If the path is empty (start == goal node and target equals the player position), add the exact target.
         if (p_Points.empty()) {
-            p_Points.push_back(p_To);
+            if (s_WalkExactTarget) {
+                p_Points.push_back(p_To);
+            }
+            else {
+                p_Points.push_back(s_GoalNodePos);
+            }
         }
         return true;
     }

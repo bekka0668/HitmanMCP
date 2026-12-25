@@ -21,6 +21,8 @@ Never use these tools on official online servers.
 ## Moving around
 
 - `walk_to_xyz {x, y, z}` is the preferred movement tool: A* pathfinding on the game nav grid, handles obstacles, stairs and floors, never teleports. `z` selects the floor (decks differ by ~3 m); take z from `get_actors` / `list_items` / `get_player`. Result reports `snapped_to_node` if the spot was not walkable.
+  - Items lying on a counter, table or plank (e.g. the items at the start of Freeform Training) are NOT on the walkable floor: pass the item's x/y/z from `list_items` and the walk stops at the nearest reachable grid node on your side (result `snapped_to_node: true`, `snap_reason`, `distance_to_requested_xy`, `hint`) - you are then usually in pickup range, so just press `F` (or check `screenshot` for the prompt). Do NOT pass a floor z with the item's x/y hoping to climb onto the counter; and never keep retrying the same target unchanged.
+  - If the walk gets stuck it detects no movement / no progress, backs up + sidesteps once, re-plans the path from the new position and retries up to 4 times; then it fails with your position and the blocking waypoint.
 - `plan_path {x, y, z}` previews the route; `nav_grid_info` shows grid status. If the grid is still being located after a load, retry shortly.
 - `walk_to` is straight-line only (short clear hops). `walk_path` takes manual waypoints.
 - Stuck or timed out while walking? Do NOT keep retrying the same target:
