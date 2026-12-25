@@ -1,0 +1,139 @@
+#pragma once
+
+#include "Common.h"
+#include <cstdint>
+
+#include "Glacier/TMap.h"
+
+class ZObjectRef;
+class ZObjectPool;
+class ZCollisionManager;
+class ZResourceContainer;
+class ZResourceManager;
+class ZGameStatsManager;
+class ZEntityManager;
+class ZMemoryManager;
+class ZGameLoopManager;
+class ZTypeRegistry;
+class ZGameTimeManager;
+class ZHitman5Module;
+class ZGameContext;
+class ZActorManager;
+class ZRenderManager;
+class ZApplicationEngineWin32;
+class ZGameUIManager;
+class ZCameraManager;
+class ZPlayerRegistry;
+class ZHM5InputManager;
+class ZContentKitManager;
+class ZHM5ActionManager;
+class ZBehaviorService;
+struct SPrimitiveBufferData;
+class IGameMode;
+class IEngineMode;
+class ZInputActionManager;
+class ZSelectionForFreeCameraEditorStyleEntity;
+template <typename T> class TArray;
+template <typename T> class TEntityRef;
+struct SD3D12ObjectPools;
+class ZServerProxyRoute;
+class ZString;
+struct SReasoningGrid;
+class ZGridManager;
+class ZHM5GridManager;
+class ZPathfinder;
+class ZInputDeviceManager;
+class ZPackageManagerBase;
+class ZUIText;
+class ZWorldInventory;
+class ZTargetManager;
+class ZRoomManager;
+class ZUIMapTrackerManager;
+class ZContractsManager;
+class ZComponentManager;
+class ZUIMapManager;
+class ZKnowledgeService;
+class ZOnlineManager;
+class ZGameKeywordManager;
+class ZRenderGraphManager;
+
+namespace bfx {
+    class SystemInstance;
+}
+
+using ZProfileServerPageProxyBaseMap = TMap<ZString, ZServerProxyRoute*>;
+
+class ZHMSDK_API Globals {
+public:
+    static ZGameLoopManager* GameLoopManager;
+    static ZTypeRegistry** TypeRegistry;
+    static ZGameTimeManager* GameTimeManager;
+    static ZHitman5Module* Hitman5Module;
+    static ZGameContext* GameContext;
+    static ZActorManager* ActorManager;
+    static uint16_t* NextActorId;
+    static ZMemoryManager** MemoryManager;
+    static ZRenderManager* RenderManager;
+    static ZApplicationEngineWin32** ApplicationEngineWin32;
+    static ZGameUIManager* GameUIManager;
+    static ZEntityManager* EntityManager;
+    static ZGameStatsManager* GameStatsManager;
+    static ZCameraManager* CameraManager;
+    static ZPlayerRegistry* PlayerRegistry;
+    static ZHM5InputManager* InputManager;
+    static ZResourceContainer** ResourceContainer;
+    static ZResourceManager* ResourceManager;
+    static ZCollisionManager** CollisionManager;
+    static ZContentKitManager* ContentKitManager;
+    static ZHM5ActionManager* HM5ActionManager;
+    static ZBehaviorService* BehaviorService;
+    static ZGridManager** GridManager;
+    static ZHM5GridManager* HM5GridManager;
+    static ZPathfinder* Pathfinder;
+    static SReasoningGrid** ActiveGrid;
+    static bfx::SystemInstance* NavPowerSystemInstance;
+    static SPrimitiveBufferData* PrimitiveBufferData;
+    static IGameMode** GameMode;
+    static IEngineMode** EngineMode;
+    static void* ZTemplateEntityFactory_vtbl;
+    static void* ZAspectEntityFactory_vtbl;
+    static void* ZCppEntityFactory_vtbl;
+    static void* ZExtendedCppEntityFactory_vtbl;
+    static void* ZUIControlEntityFactory_vtbl;
+    static void* ZRenderMaterialEntityFactory_vtbl;
+    static void* ZBehaviorTreeEntityFactory_vtbl;
+    static void* ZAudioSwitchEntityFactory_vtbl;
+    static void* ZAudioStateEntityFactory_vtbl;
+    static void* ZTemplateEntityBlueprintFactory_vtbl;
+    static void* ZAspectEntityBlueprintFactory_vtbl;
+    static void* ZCppEntityBlueprintFactory_vtbl;
+    static void* ZExtendedCppEntityBlueprintFactory_vtbl;
+    static void* ZUIControlBlueprintFactory_vtbl;
+    static void* ZRenderMaterialEntityBlueprintFactory_vtbl;
+    static void* ZBehaviorTreeEntityBlueprintFactory_vtbl;
+    static void* ZAudioSwitchBlueprintFactory_vtbl;
+    static void* ZAudioStateBlueprintFactory_vtbl;
+    static ZInputDeviceManager* InputDeviceManager;
+    static ZInputActionManager* InputActionManager;
+    static int* InputActionManager_BindMem;
+    static int* InputActionManager_Seq;
+    static TArray<TEntityRef<ZSelectionForFreeCameraEditorStyleEntity>>* Selections;
+    static SD3D12ObjectPools** D3D12ObjectPools;
+    static ZProfileServerPageProxyBaseMap* ZProfileServerPageProxyBase_m_aRouteMap;
+    static ZObjectPool* Variant8BytePool;
+    static ZObjectPool* Variant32BytePool;
+    static ZPackageManagerBase** PackageManager;
+    static ZUIText* UIText;
+    static ZWorldInventory* WorldInventory;
+    static uint32_t* WorldInventory_InvalidTicket;
+    static ZTargetManager* TargetManager;
+    static ZRoomManager** RoomManager;
+    static ZUIMapTrackerManager* UIMapTrackerManager;
+    static ZContractsManager* ContractsManager;
+    static ZComponentManager** ComponentManager;
+    static ZUIMapManager* UIMapManager;
+    static ZKnowledgeService* KnowledgeService;
+    static ZOnlineManager* OnlineManager;
+    static ZGameKeywordManager* GameKeywordManager;
+    static ZRenderGraphManager* RenderGraphManager;
+};

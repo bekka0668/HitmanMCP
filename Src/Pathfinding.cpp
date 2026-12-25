@@ -1,0 +1,677 @@
+#include "Pathfinding.h"
+
+#include <Globals.h>
+
+#include <Glacier/TArray.h>
+#include <Glacier/ZGrid.h>
+#include <Glacier/ZMath.h>
+
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <Windows.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <limits>
+#include <queue>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+namespace {
+    constexpr float c_Inf = (std::numeric_limits<float>::max)();
+
+    std::atomic<const SReasoningGrid*> g_GridCache{ nullptr };
+    std::atomic<const SGWaypoint*> g_ScanNode{ nullptr };
+    std::atomic<int> g_ScanNodeIndex{ -1 };
+    std::atomic<bool> g_ScanRunning{ false };
+    std::atomic<int> g_ScanResult{ 0 }; // 0 = none, 1 = found, -1 = finished not found
+    std::atomic<uint64_t> g_ScanBytes{ 0 };
+    std::atomic<uint64_t> g_ScanStartedAt{ 0 };
+    std::atomic<uint64_t> g_ScanFinishedAt{ 0 };
+
+    bool IsReadableMemory(const void* p_Address, const size_t p_Size) {
+        if (p_Address == nullptr || p_Size == 0) {
+            return false;
+        }
+        uintptr_t s_Current = reinterpret_cast<uintptr_t>(p_Address);
+        const uintptr_t s_End = s_Current + p_Size;
+        if (s_End < s_Current) {
+            return false;
+        }
+        while (s_Current < s_End) {
+            MEMORY_BASIC_INFORMATION s_Info{};
+            if (VirtualQuery(reinterpret_cast<LPCVOID>(s_Current), &s_Info, sizeof(s_Info)) == 0) {
+                return false;
+            }
+            if (s_Info.State != MEM_COMMIT || (s_Info.Protect & PAGE_GUARD) != 0 || (s_Info.Protect & PAGE_NOACCESS) != 0) {
+                return false;
+            }
+            const DWORD s_Protect = s_Info.Protect & 0xFF;
+            const bool s_Readable = s_Protect == PAGE_READONLY || s_Protect == PAGE_READWRITE || s_Protect == PAGE_WRITECOPY ||
+                s_Protect == PAGE_EXECUTE_READ || s_Protect == PAGE_EXECUTE_READWRITE || s_Protect == PAGE_EXECUTE_WRITECOPY;
+            if (!s_Readable) {
+                return false;
+            }
+            const uintptr_t s_RegionBase = reinterpret_cast<uintptr_t>(s_Info.BaseAddress);
+            const uintptr_t s_RegionEnd = s_RegionBase + s_Info.RegionSize;
+            if (s_RegionEnd <= s_Current) {
+                return false;
+            }
+            s_Current = s_RegionEnd;
+        }
+        return true;
+    }
+
+    // Structural validation of a suspected SReasoningGrid object. When p_Node is given,
+    // the waypoint array start must equal p_Node - p_NodeIndex.
+    bool IsSaneGrid(const SReasoningGrid* p_Grid, const SGWaypoint* p_Node, const int p_NodeIndex) {
+        if (p_Grid == nullptr || !IsReadableMemory(p_Grid, sizeof(SReasoningGrid))) {
+            return false;
+        }
+        const SGWaypoint* s_Begin = p_Grid->m_WaypointList.m_pBegin;
+        const SGWaypoint* s_End = p_Grid->m_WaypointList.m_pEnd;
+        if (s_Begin == nullptr || s_End == nullptr || s_End <= s_Begin) {
+            return false;
+        }
+        const size_t s_Count = static_cast<size_t>(s_End - s_Begin);
+        if (s_Count == 0 || s_Count > 500000) {
+            return false;
+        }
+        if (p_Node != nullptr && s_Begin != p_Node - p_NodeIndex) {
+            return false;
+        }
+        if (!IsReadableMemory(s_Begin, s_Count * sizeof(SGWaypoint))) {
+            return false;
+        }
+        const float s_Spacing = p_Grid->m_Properties.fGridSpacing;
+        const int32_t s_Width = p_Grid->m_Properties.nGridWidth;
+        const int32_t s_VisibilityRange = p_Grid->m_Properties.nVisibilityRange;
+        if (!(s_Spacing > 0.05f && s_Spacing < 20.0f)) {
+            return false;
+        }
+        if (!(s_Width > 0 && s_Width < 500000)) {
+            return false;
+        }
+        if (!(s_VisibilityRange > 0 && s_VisibilityRange < 500)) {
+            return false;
+        }
+        return true;
+    }
+
+    // Sanity-check the local player's grid node pointer before trusting it to derive the
+    // waypoint array address (it may be uninitialised right after a scene starts).
+    bool IsSaneNodePointer(const SGWaypoint* p_Node, const int p_NodeIndex) {
+        if (p_Node == nullptr || p_NodeIndex < 0 || p_NodeIndex > 65534 || !IsReadableMemory(p_Node, sizeof(SGWaypoint))) {
+            return false;
+        }
+        const float4 s_Pos = p_Node->vPos;
+        if (!std::isfinite(s_Pos.x) || !std::isfinite(s_Pos.y) || !std::isfinite(s_Pos.z)) {
+            return false;
+        }
+        if (std::fabs(s_Pos.x) > 100000.0f || std::fabs(s_Pos.y) > 100000.0f || std::fabs(s_Pos.z) > 10000.0f) {
+            return false;
+        }
+        if (std::fabs(s_Pos.x) < 1e-4f && std::fabs(s_Pos.y) < 1e-4f && std::fabs(s_Pos.z) < 1e-4f) {
+            return false;
+        }
+        return true;
+    }
+
+    const SReasoningGrid* ScanRangeForGrid(const uintptr_t p_Start, const uintptr_t p_End, const uintptr_t p_Needle, const SGWaypoint* p_Node, const int p_NodeIndex) {
+        if (p_End <= p_Start || p_End - p_Start > 0x80000000ull) {
+            return nullptr;
+        }
+        uintptr_t s_Pos = (p_Start + 7) & ~static_cast<uintptr_t>(7);
+        for (; s_Pos + sizeof(uintptr_t) <= p_End; s_Pos += sizeof(uintptr_t)) {
+            if (*reinterpret_cast<const uintptr_t*>(s_Pos) != p_Needle) {
+                continue;
+            }
+            const auto* s_Candidate = reinterpret_cast<const SReasoningGrid*>(s_Pos);
+            if (IsSaneGrid(s_Candidate, p_Node, p_NodeIndex)) {
+                return s_Candidate;
+            }
+        }
+        return nullptr;
+    }
+
+    // Bounded scan of private committed read/write regions in [p_WindowBegin, p_WindowEnd)
+    // (game-thread safe, no more than c_MaxBytes are inspected).
+    const SReasoningGrid* ScanPrivateMemoryForGrid(const uintptr_t p_WindowBegin, const uintptr_t p_WindowEnd, const uintptr_t p_Needle, const SGWaypoint* p_Node, const int p_NodeIndex, const uint64_t p_MaxBytes) {
+        MEMORY_BASIC_INFORMATION s_Info{};
+        uintptr_t s_Address = (p_WindowBegin & ~static_cast<uintptr_t>(0xFFFF));
+        const uintptr_t s_Limit = p_WindowEnd;
+        uint64_t s_Scanned = 0;
+        while (s_Address < s_Limit && VirtualQuery(reinterpret_cast<LPCVOID>(s_Address), &s_Info, sizeof(s_Info)) != 0) {
+            const uintptr_t s_RegionBase = reinterpret_cast<uintptr_t>(s_Info.BaseAddress);
+            const uintptr_t s_RegionEnd = s_RegionBase + s_Info.RegionSize;
+            const DWORD s_Protect = s_Info.Protect & 0xFF;
+            const bool s_Scanable = s_Info.State == MEM_COMMIT && s_Info.Type == MEM_PRIVATE &&
+                (s_Info.Protect & PAGE_GUARD) == 0 &&
+                (s_Protect == PAGE_READWRITE || s_Protect == PAGE_WRITECOPY || s_Protect == PAGE_EXECUTE_READWRITE || s_Protect == PAGE_EXECUTE_WRITECOPY) &&
+                s_Info.RegionSize <= 0x40000000ull;
+            if (s_Scanable) {
+                const uintptr_t s_From = (std::max)(s_RegionBase, s_Address);
+                const uintptr_t s_To = (std::min)(s_RegionEnd, s_Limit);
+                if (s_To > s_From) {
+                    if (const SReasoningGrid* s_Found = ScanRangeForGrid(s_From, s_To, p_Needle, p_Node, p_NodeIndex)) {
+                        return s_Found;
+                    }
+                    s_Scanned += (s_To - s_From);
+                    if (s_Scanned >= p_MaxBytes) {
+                        break;
+                    }
+                }
+            }
+            if (s_RegionEnd <= s_Address) {
+                break;
+            }
+            s_Address = s_RegionEnd;
+        }
+        return nullptr;
+    }
+
+    // ReadProcessMemory-based validation for the background scanner (never faults).
+    bool ValidateCandidateRemote(const HANDLE p_Process, const uintptr_t p_Address, const uintptr_t p_Needle, const SGWaypoint* p_Node, const int p_NodeIndex) {
+        SReasoningGrid s_Copy{};
+        SIZE_T s_Got = 0;
+        if (!ReadProcessMemory(p_Process, reinterpret_cast<LPCVOID>(p_Address), &s_Copy, sizeof(s_Copy), &s_Got) || s_Got != sizeof(s_Copy)) {
+            return false;
+        }
+        const uintptr_t s_Begin = reinterpret_cast<uintptr_t>(s_Copy.m_WaypointList.m_pBegin);
+        const uintptr_t s_End = reinterpret_cast<uintptr_t>(s_Copy.m_WaypointList.m_pEnd);
+        if (s_Begin != p_Needle || s_Begin == 0 || s_End <= s_Begin) {
+            return false;
+        }
+        const size_t s_Count = (s_End - s_Begin) / sizeof(SGWaypoint);
+        if (s_Count < 8 || s_Count > 500000) {
+            return false;
+        }
+        const uintptr_t s_ExpectedEnd = s_Begin + s_Count * sizeof(SGWaypoint);
+        if (s_ExpectedEnd != s_End) {
+            return false;
+        }
+        if (p_Node != nullptr && s_Begin != reinterpret_cast<uintptr_t>(p_Node) - static_cast<uintptr_t>(p_NodeIndex) * sizeof(SGWaypoint)) {
+            return false;
+        }
+        const float s_Spacing = s_Copy.m_Properties.fGridSpacing;
+        const int32_t s_Width = s_Copy.m_Properties.nGridWidth;
+        const int32_t s_Visibility = s_Copy.m_Properties.nVisibilityRange;
+        if (!(s_Spacing > 0.05f && s_Spacing < 20.0f) || !(s_Width > 0 && s_Width < 500000) || !(s_Visibility > 0 && s_Visibility < 500)) {
+            return false;
+        }
+        // Make sure the waypoint array itself is readable.
+        SGWaypoint s_First{};
+        if (!ReadProcessMemory(p_Process, s_Copy.m_WaypointList.m_pBegin, &s_First, sizeof(s_First), &s_Got) || s_Got != sizeof(s_First)) {
+            return false;
+        }
+        return true;
+    }
+
+    // Background full-memory scan: runs on a worker thread, reads memory via
+    // ReadProcessMemory, never touches game thread state and never stalls rendering/logic.
+    void StartBackgroundGridScan(const uintptr_t p_Needle, const SGWaypoint* p_Node, const int p_NodeIndex) {
+        bool s_Expected = false;
+        if (!g_ScanRunning.compare_exchange_strong(s_Expected, true)) {
+            return;
+        }
+        g_ScanNode.store(p_Node);
+        g_ScanNodeIndex.store(p_NodeIndex);
+        g_ScanResult.store(0);
+        g_ScanBytes.store(0);
+        g_ScanStartedAt.store(GetTickCount64());
+        g_ScanFinishedAt.store(0);
+
+        std::thread([p_Needle, p_Node, p_NodeIndex, s_Process = GetCurrentProcess()]() {
+            constexpr SIZE_T c_ChunkBytes = 2 * 1024 * 1024;
+            std::vector<uint8_t> s_Buffer(c_ChunkBytes + 16);
+            uint64_t s_Total = 0;
+            bool s_Found = false;
+
+            MEMORY_BASIC_INFORMATION s_Info{};
+            uintptr_t s_Address = 0x10000;
+            while (s_Address < 0x7FFFFFFF0000ull && VirtualQuery(reinterpret_cast<LPCVOID>(s_Address), &s_Info, sizeof(s_Info)) != 0) {
+                const uintptr_t s_RegionBase = reinterpret_cast<uintptr_t>(s_Info.BaseAddress);
+                const uintptr_t s_RegionEnd = s_RegionBase + s_Info.RegionSize;
+                const DWORD s_Protect = s_Info.Protect & 0xFF;
+                const bool s_Scanable = s_Info.State == MEM_COMMIT && s_Info.Type == MEM_PRIVATE &&
+                    (s_Info.Protect & PAGE_GUARD) == 0 &&
+                    (s_Protect == PAGE_READWRITE || s_Protect == PAGE_WRITECOPY || s_Protect == PAGE_EXECUTE_READWRITE || s_Protect == PAGE_EXECUTE_WRITECOPY);
+                if (s_Scanable) {
+                    uintptr_t s_Offset = 0;
+                    const uintptr_t s_Size = s_RegionEnd - s_RegionBase;
+                    while (s_Offset < s_Size && !s_Found) {
+                        const SIZE_T s_ToRead = static_cast<SIZE_T>((std::min)(static_cast<uintptr_t>(c_ChunkBytes), s_Size - s_Offset));
+                        SIZE_T s_Read = 0;
+                        if (!ReadProcessMemory(s_Process, reinterpret_cast<LPCVOID>(s_RegionBase + s_Offset), s_Buffer.data(), s_ToRead, &s_Read) || s_Read < sizeof(uintptr_t)) {
+                            // If a page turned unreadable mid-chunk, retry in 64 KB steps.
+                            bool s_StepFailed = false;
+                            for (SIZE_T s_Sub = 0; s_Sub < s_ToRead && !s_Found && !s_StepFailed; s_Sub += 0x10000) {
+                                const SIZE_T s_Step = (std::min)(static_cast<SIZE_T>(0x10000), s_ToRead - s_Sub);
+                                SIZE_T s_Got = 0;
+                                if (!ReadProcessMemory(s_Process, reinterpret_cast<LPCVOID>(s_RegionBase + s_Offset + s_Sub), s_Buffer.data(), s_Step, &s_Got)) {
+                                    s_StepFailed = true;
+                                    break;
+                                }
+                                const uintptr_t s_Aligned = (reinterpret_cast<uintptr_t>(s_Buffer.data()) + 7) & ~static_cast<uintptr_t>(7);
+                                const size_t s_Skip = s_Aligned - reinterpret_cast<uintptr_t>(s_Buffer.data());
+                                for (size_t s_I = s_Skip; s_I + sizeof(uintptr_t) <= s_Got; s_I += sizeof(uintptr_t)) {
+                                    uintptr_t s_Value = 0;
+                                    std::memcpy(&s_Value, s_Buffer.data() + s_I, sizeof(s_Value));
+                                    if (s_Value == p_Needle) {
+                                        // Candidate address in the target process.
+                                        const uintptr_t s_Candidate = s_RegionBase + s_Offset + s_Sub + s_I;
+                                        if (ValidateCandidateRemote(s_Process, s_Candidate, p_Needle, p_Node, p_NodeIndex)) {
+                                            g_GridCache.store(reinterpret_cast<const SReasoningGrid*>(s_Candidate));
+                                            s_Found = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                s_Total += s_Got;
+                                g_ScanBytes.store(s_Total);
+                            }
+                            s_Offset += s_ToRead;
+                            continue;
+                        }
+                        const uintptr_t s_Aligned = (reinterpret_cast<uintptr_t>(s_Buffer.data()) + 7) & ~static_cast<uintptr_t>(7);
+                        const size_t s_Skip = s_Aligned - reinterpret_cast<uintptr_t>(s_Buffer.data());
+                        for (size_t s_I = s_Skip; s_I + sizeof(uintptr_t) <= s_Read && !s_Found; s_I += sizeof(uintptr_t)) {
+                            uintptr_t s_Value = 0;
+                            std::memcpy(&s_Value, s_Buffer.data() + s_I, sizeof(s_Value));
+                            if (s_Value == p_Needle) {
+                                const uintptr_t s_Candidate = s_RegionBase + s_Offset + s_I;
+                                if (ValidateCandidateRemote(s_Process, s_Candidate, p_Needle, p_Node, p_NodeIndex)) {
+                                    g_GridCache.store(reinterpret_cast<const SReasoningGrid*>(s_Candidate));
+                                    s_Found = true;
+                                    break;
+                                }
+                            }
+                        }
+                        s_Total += s_Read;
+                        g_ScanBytes.store(s_Total);
+                        s_Offset += s_Read;
+                    }
+                }
+                if (s_RegionEnd <= s_Address) {
+                    break;
+                }
+                s_Address = s_RegionEnd;
+            }
+            g_ScanResult.store(s_Found ? 1 : -1);
+            g_ScanFinishedAt.store(GetTickCount64());
+            g_ScanRunning.store(false);
+        }).detach();
+    }
+
+    // Returns the active reasoning grid. The SDK's Globals::ActiveGrid slot is null in some
+    // scenes/builds even though the grid is loaded, so fall back to recovering the grid from
+    // the local player's grid node (Globals::HM5GridManager->m_HitmanNode): a bounded quick
+    // scan around the waypoint array first, then an asynchronous background full-memory scan
+    // (which never blocks the game thread).
+    const SReasoningGrid* GetGrid() {
+        // 1) Fast path: the SDK's active grid global, when valid.
+        const SReasoningGrid* s_Active = Globals::ActiveGrid != nullptr ? *Globals::ActiveGrid : nullptr;
+        if (s_Active != nullptr && IsSaneGrid(s_Active, nullptr, 0)) {
+            g_GridCache.store(s_Active);
+            return s_Active;
+        }
+
+        // 2) Cached/recovered grid from the local player's grid node.
+        if (Globals::HM5GridManager != nullptr) {
+            const ZGridNodeRef& s_NodeRef = Globals::HM5GridManager->m_HitmanNode;
+            const SGWaypoint* s_Node = s_NodeRef.GetNode();
+            const int s_NodeIndex = static_cast<int>(s_NodeRef.m_nNodeIndex);
+            if (IsSaneNodePointer(s_Node, s_NodeIndex)) {
+                const SReasoningGrid* s_Cached = g_GridCache.load();
+                if (s_Cached != nullptr && IsSaneGrid(s_Cached, s_Node, s_NodeIndex)) {
+                    return s_Cached;
+                }
+                if (s_Cached != nullptr) {
+                    g_GridCache.store(nullptr);
+                }
+                const uintptr_t s_WaypointBegin = reinterpret_cast<uintptr_t>(s_Node) - static_cast<uintptr_t>(s_NodeIndex) * sizeof(SGWaypoint);
+
+                // 2a) Quick bounded scan in a window around the waypoint array (usually the
+                // grid header lives in the same heap area) - capped at ~192 MB per call.
+                constexpr uintptr_t c_Window = 0x4000000; // 64 MB
+                const uintptr_t s_WinBegin = s_WaypointBegin > c_Window ? s_WaypointBegin - c_Window : 0x10000;
+                const uintptr_t s_WinEnd = s_WaypointBegin + c_Window;
+                if (const SReasoningGrid* s_Found = ScanPrivateMemoryForGrid(s_WinBegin, s_WinEnd, s_WaypointBegin, s_Node, s_NodeIndex, uint64_t{ 192 } * 1024 * 1024)) {
+                    g_GridCache.store(s_Found);
+                    return s_Found;
+                }
+
+                // 2b) Otherwise launch the background scan once for this node pointer.
+                const bool s_SameScanTarget = (g_ScanNode.load() == s_Node && g_ScanNodeIndex.load() == s_NodeIndex);
+                if (!g_ScanRunning.load() && (!s_SameScanTarget || g_ScanResult.load() == 0)) {
+                    StartBackgroundGridScan(s_WaypointBegin, s_Node, s_NodeIndex);
+                }
+            }
+        }
+        return nullptr;
+    }
+
+    int GetNodeCount(const SReasoningGrid* p_Grid) {
+        if (!p_Grid) {
+            return 0;
+        }
+        const int s_ArrayCount = static_cast<int>(p_Grid->m_WaypointList.size());
+        const int s_DeclaredCount = static_cast<int>(p_Grid->m_nNodeCount);
+        if (s_DeclaredCount > 0 && s_DeclaredCount <= s_ArrayCount) {
+            return s_DeclaredCount;
+        }
+        return s_ArrayCount;
+    }
+
+    bool IsValidNodePos(const float4& p_Pos) {
+        if (!std::isfinite(p_Pos.x) || !std::isfinite(p_Pos.y) || !std::isfinite(p_Pos.z)) {
+            return false;
+        }
+        // Unused/placeholder nodes sit exactly at the origin.
+        if (std::fabs(p_Pos.x) < 1e-4f && std::fabs(p_Pos.y) < 1e-4f && std::fabs(p_Pos.z) < 1e-4f) {
+            return false;
+        }
+        return true;
+    }
+
+    SVector3 ToVec(const float4& p_Value) {
+        return SVector3(p_Value.x, p_Value.y, p_Value.z);
+    }
+
+    float HorizontalDistance(const SVector3& p_A, const SVector3& p_B) {
+        return std::hypot(p_A.x - p_B.x, p_A.y - p_B.y);
+    }
+
+    int FindNearestNodeImpl(const SReasoningGrid* p_Grid, const SVector3& p_Point, const float p_MaxDz, SVector3* p_NodePos) {
+        const int s_Count = GetNodeCount(p_Grid);
+        int s_Best = -1;
+        float s_BestScore = c_Inf;
+        for (int i = 0; i < s_Count; ++i) {
+            const SGWaypoint* s_Node = p_Grid->GetNode(static_cast<unsigned short>(i));
+            if (!s_Node || !IsValidNodePos(s_Node->vPos)) {
+                continue;
+            }
+            const float s_Dz = std::fabs(s_Node->vPos.z - p_Point.z);
+            if (p_MaxDz > 0.0f && s_Dz > p_MaxDz) {
+                continue;
+            }
+            const float s_D2 = std::hypot(s_Node->vPos.x - p_Point.x, s_Node->vPos.y - p_Point.y);
+            // Prefer same-floor nodes: a 1 m vertical mismatch counts like 1.5 m horizontally.
+            const float s_Score = s_D2 + s_Dz * 1.5f;
+            if (s_Score < s_BestScore) {
+                s_BestScore = s_Score;
+                s_Best = i;
+            }
+        }
+        if (s_Best >= 0 && p_NodePos != nullptr) {
+            *p_NodePos = ToVec(p_Grid->GetNode(static_cast<unsigned short>(s_Best))->vPos);
+        }
+        return s_Best;
+    }
+
+    // Edge validation: the neighbor must be in range, valid, and plausibly on the same
+    // floor/stairs link (reject teleport-like vertical jumps).
+    bool ValidEdge(const SReasoningGrid* p_Grid, const std::vector<uint8_t>& p_Valid, const int p_From, const int p_To, const int p_Count) {
+        if (p_To < 0 || p_To >= p_Count || p_To == p_From || !p_Valid[static_cast<size_t>(p_To)]) {
+            return false;
+        }
+        const float s_ZFrom = p_Grid->GetNode(static_cast<unsigned short>(p_From))->vPos.z;
+        const float s_ZTo = p_Grid->GetNode(static_cast<unsigned short>(p_To))->vPos.z;
+        return std::fabs(s_ZFrom - s_ZTo) <= 4.0f;
+    }
+}
+
+namespace Pathfinding {
+    bool IsAvailable() {
+        const SReasoningGrid* s_Grid = GetGrid();
+        return s_Grid != nullptr && GetNodeCount(s_Grid) > 0;
+    }
+
+    nlohmann::json GridSummary() {
+        const SReasoningGrid* s_Grid = GetGrid();
+        auto s_Ptr = [](const void* p_P) -> std::string {
+            char s_Buf[32]{};
+            std::snprintf(s_Buf, sizeof(s_Buf), "0x%llx", static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(p_P)));
+            return s_Buf;
+        };
+        nlohmann::json s_Diag = {
+            { "grid_source", s_Grid != nullptr ? (Globals::ActiveGrid != nullptr && *Globals::ActiveGrid == s_Grid ? "sdk_global" : "recovered_from_hitman_node") : "none" },
+            { "globals_active_grid_slot", s_Ptr(Globals::ActiveGrid) },
+            { "active_grid_value", s_Ptr(Globals::ActiveGrid != nullptr ? *Globals::ActiveGrid : nullptr) },
+            { "grid_cache", s_Ptr(s_Grid) },
+            { "background_scan_running", g_ScanRunning.load() },
+            { "background_scan_result", g_ScanResult.load() },
+            { "background_scan_bytes", static_cast<uint64_t>(g_ScanBytes.load()) },
+            { "background_scan_started_at_ms", static_cast<uint64_t>(g_ScanStartedAt.load()) },
+            { "background_scan_finished_at_ms", static_cast<uint64_t>(g_ScanFinishedAt.load()) }
+        };
+        if (Globals::HM5GridManager) {
+            const ZGridNodeRef& s_Node = Globals::HM5GridManager->m_HitmanNode;
+            s_Diag["hitman_node_ptr"] = s_Ptr(s_Node.GetNode());
+            s_Diag["hitman_node_index"] = static_cast<int>(s_Node.m_nNodeIndex);
+            s_Diag["hitman_node_sane"] = IsSaneNodePointer(s_Node.GetNode(), static_cast<int>(s_Node.m_nNodeIndex));
+        }
+        if (!s_Grid) {
+            nlohmann::json s_Result = { { "available", false }, { "diagnostics", std::move(s_Diag) } };
+            if (g_ScanRunning.load()) {
+                s_Result["reason"] = "reasoning grid is loaded but its header is still being located in the background; retry shortly";
+            }
+            else if (g_ScanResult.load() != 0) {
+                s_Result["reason"] = "reasoning grid header could not be located in memory (player node pointer may be stale); retrying when the player's grid node changes";
+            }
+            else {
+                s_Result["reason"] = "reasoning grid is not available yet";
+            }
+            return s_Result;
+        }
+
+        const int s_Count = GetNodeCount(s_Grid);
+        int s_ValidCount = 0;
+        int s_WithEdges = 0;
+        int s_EdgeCount = 0;
+        float s_MinX = c_Inf, s_MinY = c_Inf, s_MinZ = c_Inf;
+        float s_MaxX = -c_Inf, s_MaxY = -c_Inf, s_MaxZ = -c_Inf;
+        std::vector<int> s_Layers;
+        for (int i = 0; i < s_Count; ++i) {
+            const SGWaypoint* s_Node = s_Grid->GetNode(static_cast<unsigned short>(i));
+            if (!s_Node || !IsValidNodePos(s_Node->vPos)) {
+                continue;
+            }
+            ++s_ValidCount;
+            s_MinX = (std::min)(s_MinX, s_Node->vPos.x);
+            s_MinY = (std::min)(s_MinY, s_Node->vPos.y);
+            s_MinZ = (std::min)(s_MinZ, s_Node->vPos.z);
+            s_MaxX = (std::max)(s_MaxX, s_Node->vPos.x);
+            s_MaxY = (std::max)(s_MaxY, s_Node->vPos.y);
+            s_MaxZ = (std::max)(s_MaxZ, s_Node->vPos.z);
+            int s_Degree = 0;
+            for (int k = 0; k < 8; ++k) {
+                const int s_N = s_Node->Neighbors[k];
+                if (s_N >= 0 && s_N < s_Count) {
+                    ++s_Degree;
+                }
+            }
+            if (s_Degree > 0) {
+                ++s_WithEdges;
+            }
+            s_EdgeCount += s_Degree;
+            if (std::find(s_Layers.begin(), s_Layers.end(), static_cast<int>(s_Node->nLayerIndex)) == s_Layers.end()) {
+                s_Layers.push_back(static_cast<int>(s_Node->nLayerIndex));
+            }
+        }
+        std::sort(s_Layers.begin(), s_Layers.end());
+        return {
+            { "available", s_Count > 0 },
+            { "diagnostics", std::move(s_Diag) },
+            { "node_count", s_Count },
+            { "valid_nodes", s_ValidCount },
+            { "nodes_with_edges", s_WithEdges },
+            { "directed_edge_count", s_EdgeCount },
+            { "layer_indices", s_Layers },
+            { "grid_spacing", s_Grid->m_Properties.fGridSpacing },
+            { "bounds_min", { { "x", s_MinX }, { "y", s_MinY }, { "z", s_MinZ } } },
+            { "bounds_max", { { "x", s_MaxX }, { "y", s_MaxY }, { "z", s_MaxZ } } }
+        };
+    }
+
+    int FindNearestNode(const SVector3& p_Point, const float p_MaxDz, SVector3* p_NodePos) {
+        const SReasoningGrid* s_Grid = GetGrid();
+        if (!s_Grid) {
+            return -1;
+        }
+        return FindNearestNodeImpl(s_Grid, p_Point, p_MaxDz, p_NodePos);
+    }
+
+    bool FindPath(
+        const SVector3& p_From,
+        const SVector3& p_To,
+        std::vector<SVector3>& p_Points,
+        std::string* p_Error
+    ) {
+        auto s_Fail = [p_Error](const std::string& p_Message) {
+            if (p_Error != nullptr) {
+                *p_Error = p_Message;
+            }
+            return false;
+        };
+        p_Points.clear();
+        const SReasoningGrid* s_Grid = GetGrid();
+        if (!s_Grid) {
+            return s_Fail("The reasoning grid (nav waypoint graph) is not available yet (still locating it after scene load, or this scene has no grid). Call nav_grid_info to check diagnostics.");
+        }
+        const int s_Count = GetNodeCount(s_Grid);
+        if (s_Count <= 0) {
+            return s_Fail("The reasoning grid has no nodes.");
+        }
+
+        std::vector<uint8_t> s_Valid(static_cast<size_t>(s_Count), 0);
+        for (int i = 0; i < s_Count; ++i) {
+            const SGWaypoint* s_Node = s_Grid->GetNode(static_cast<unsigned short>(i));
+            s_Valid[static_cast<size_t>(i)] = (s_Node && IsValidNodePos(s_Node->vPos)) ? 1 : 0;
+        }
+
+        SVector3 s_StartNodePos{};
+        SVector3 s_GoalNodePos{};
+        // Prefer nodes on the same floor (within 2.5 m); fall back to the closest node anywhere.
+        int s_Start = FindNearestNodeImpl(s_Grid, p_From, 2.5f, &s_StartNodePos);
+        if (s_Start < 0) {
+            s_Start = FindNearestNodeImpl(s_Grid, p_From, 0.0f, &s_StartNodePos);
+        }
+        if (s_Start < 0) {
+            return s_Fail("Could not find a reasoning-grid node near the start position.");
+        }
+        int s_Goal = FindNearestNodeImpl(s_Grid, p_To, 2.5f, &s_GoalNodePos);
+        if (s_Goal < 0) {
+            s_Goal = FindNearestNodeImpl(s_Grid, p_To, 0.0f, &s_GoalNodePos);
+        }
+        if (s_Goal < 0) {
+            return s_Fail("Could not find a reasoning-grid node near the target position.");
+        }
+
+        if (std::fabs(s_GoalNodePos.z - p_To.z) > 1.6f) {
+            return s_Fail(
+                "Target (" + std::to_string(p_To.x) + ", " + std::to_string(p_To.y) + ", " + std::to_string(p_To.z) +
+                ") is on floor z=" + std::to_string(p_To.z) + " but the nearest walkable grid floor is z=" +
+                std::to_string(s_GoalNodePos.z) + " at (" + std::to_string(s_GoalNodePos.x) + ", " +
+                std::to_string(s_GoalNodePos.y) + "). Adjust x/y/z to a reachable floor."
+            );
+        }
+
+        std::vector<float> s_G(static_cast<size_t>(s_Count), c_Inf);
+        std::vector<int> s_Came(static_cast<size_t>(s_Count), -1);
+        std::vector<uint8_t> s_Closed(static_cast<size_t>(s_Count), 0);
+
+        auto s_Heuristic = [&](const int p_Node) -> float {
+            const float4& s_Pos = s_Grid->GetNode(static_cast<unsigned short>(p_Node))->vPos;
+            const float s_Dx = s_Pos.x - s_GoalNodePos.x;
+            const float s_Dy = s_Pos.y - s_GoalNodePos.y;
+            const float s_Dz = s_Pos.z - s_GoalNodePos.z;
+            return std::sqrt(s_Dx * s_Dx + s_Dy * s_Dy + s_Dz * s_Dz);
+        };
+
+        using QueueEntry = std::pair<float, int>;
+        std::priority_queue<QueueEntry, std::vector<QueueEntry>, std::greater<QueueEntry>> s_Open;
+        s_G[static_cast<size_t>(s_Start)] = 0.0f;
+        s_Open.push({ s_Heuristic(s_Start), s_Start });
+
+        bool s_Found = false;
+        int s_Expanded = 0;
+        while (!s_Open.empty()) {
+            const auto [s_F, s_Current] = s_Open.top();
+            s_Open.pop();
+            if (s_Closed[static_cast<size_t>(s_Current)]) {
+                continue;
+            }
+            s_Closed[static_cast<size_t>(s_Current)] = 1;
+            if (s_Current == s_Goal) {
+                s_Found = true;
+                break;
+            }
+            if (++s_Expanded > 200000) {
+                break;
+            }
+            const SGWaypoint* s_Node = s_Grid->GetNode(static_cast<unsigned short>(s_Current));
+            const float4 s_CurrentPos = s_Node->vPos;
+            for (int k = 0; k < 8; ++k) {
+                const int s_Neighbor = s_Node->Neighbors[k];
+                if (!ValidEdge(s_Grid, s_Valid, s_Current, s_Neighbor, s_Count) || s_Closed[static_cast<size_t>(s_Neighbor)]) {
+                    continue;
+                }
+                const float4& s_NPos = s_Grid->GetNode(static_cast<unsigned short>(s_Neighbor))->vPos;
+                const float s_Dx = s_NPos.x - s_CurrentPos.x;
+                const float s_Dy = s_NPos.y - s_CurrentPos.y;
+                const float s_Dz = s_NPos.z - s_CurrentPos.z;
+                const float s_Cost = std::sqrt(s_Dx * s_Dx + s_Dy * s_Dy + s_Dz * s_Dz);
+                const float s_Tentative = s_G[static_cast<size_t>(s_Current)] + s_Cost;
+                if (s_Tentative < s_G[static_cast<size_t>(s_Neighbor)]) {
+                    s_G[static_cast<size_t>(s_Neighbor)] = s_Tentative;
+                    s_Came[static_cast<size_t>(s_Neighbor)] = s_Current;
+                    s_Open.push({ s_Tentative + s_Heuristic(s_Neighbor), s_Neighbor });
+                }
+            }
+        }
+        if (!s_Found) {
+            return s_Fail(
+                "No walkable path exists from the player's grid node (nearest " + std::to_string(s_StartNodePos.x) + ", " +
+                std::to_string(s_StartNodePos.y) + ", " + std::to_string(s_StartNodePos.z) + ") to the target's grid node (nearest " +
+                std::to_string(s_GoalNodePos.x) + ", " + std::to_string(s_GoalNodePos.y) + ", " +
+                std::to_string(s_GoalNodePos.z) + "). They are probably in disconnected areas/floors."
+            );
+        }
+
+        std::vector<int> s_NodePath;
+        for (int s_At = s_Goal; s_At >= 0; s_At = s_Came[static_cast<size_t>(s_At)]) {
+            s_NodePath.push_back(s_At);
+            if (s_At == s_Start) {
+                break;
+            }
+        }
+        std::reverse(s_NodePath.begin(), s_NodePath.end());
+
+        // Emit nodes after the start node (the player is already near the start node).
+        for (size_t i = 1; i < s_NodePath.size(); ++i) {
+            p_Points.push_back(ToVec(s_Grid->GetNode(static_cast<unsigned short>(s_NodePath[i]))->vPos));
+        }
+
+        const SVector3 s_LastNode = p_Points.empty() ? s_StartNodePos : p_Points.back();
+        const float s_FinalHorizontal = HorizontalDistance(s_LastNode, p_To);
+        if (s_FinalHorizontal <= 3.0f && std::fabs(s_LastNode.z - p_To.z) <= 1.6f) {
+            // Walk the last stretch from the grid node to the exact requested spot.
+            if (s_FinalHorizontal > 0.05f) {
+                p_Points.push_back(p_To);
+            }
+        }
+        // If the path is empty (start == goal node and target equals the player position), add the exact target.
+        if (p_Points.empty()) {
+            p_Points.push_back(p_To);
+        }
+        return true;
+    }
+}

@@ -1,0 +1,1551 @@
+#include "Automation.h"
+
+#include "InputTools.h"
+#include "Log.h"
+#include "Pathfinding.h"
+#include "ToolArgs.h"
+
+#include <IModSDK.h>
+#include <Globals.h>
+#include <Functions.h>
+
+#include <Glacier/ZActor.h>
+#include <Glacier/ZCameraEntity.h>
+#include <Glacier/ZGameTime.h>
+#include <Glacier/ZHitman5.h>
+#include <Glacier/ZModule.h>
+#include <Glacier/ZScene.h>
+#include <Glacier/ZSpatialEntity.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace {
+    constexpr float c_Rad2Deg = 57.29577951308232f;
+    constexpr float c_Deg2Rad = 0.017453292519943295f;
+
+    float ClampF(const float p_Value, const float p_Min, const float p_Max) {
+        return (std::max)(p_Min, (std::min)(p_Max, p_Value));
+    }
+
+    float WrapDeg(float p_Value) {
+        while (p_Value > 180.0f) p_Value -= 360.0f;
+        while (p_Value <= -180.0f) p_Value += 360.0f;
+        return p_Value;
+    }
+
+    nlohmann::json VecJson(const SVector3& p_Value) {
+        return { { "x", p_Value.x }, { "y", p_Value.y }, { "z", p_Value.z } };
+    }
+
+    struct CameraView {
+        SVector3 Position;
+        SVector3 Forward;
+        float YawDeg = 0.0f;
+        float PitchDeg = 0.0f;
+    };
+
+    bool GetCameraView(CameraView& p_Out) {
+        if (!Functions::GetCurrentCamera) {
+            return false;
+        }
+        ZCameraEntity* s_Camera = Functions::GetCurrentCamera->Call();
+        if (!s_Camera) {
+            return false;
+        }
+        const SMatrix s_Matrix = s_Camera->GetObjectToWorldMatrix();
+        p_Out.Position = SVector3(s_Matrix.Trans);
+        p_Out.Forward = SVector3(s_Matrix.ZAxis) * -1.0f;
+        p_Out.Forward.Normalize();
+        if (!(p_Out.Forward.Length() > 0.5f)) {
+            return false;
+        }
+        p_Out.YawDeg = std::atan2f(p_Out.Forward.y, p_Out.Forward.x) * c_Rad2Deg;
+        p_Out.PitchDeg = std::asinf(ClampF(p_Out.Forward.z, -1.0f, 1.0f)) * c_Rad2Deg;
+        return true;
+    }
+
+    enum class StepType {
+        Key,
+        MouseMove,
+        MouseButton,
+        MouseWheel,
+        Wait,
+        WalkTo,
+        WalkXyz,
+        AimAt,
+        Shoot
+    };
+
+    const char* StepTypeName(const StepType p_Type) {
+        switch (p_Type) {
+            case StepType::Key: return "key";
+            case StepType::MouseMove: return "mousemove";
+            case StepType::MouseButton: return "mousebutton";
+            case StepType::MouseWheel: return "mousewheel";
+            case StepType::Wait: return "wait";
+            case StepType::WalkTo: return "walk_to";
+            case StepType::WalkXyz: return "walk_xyz";
+            case StepType::AimAt: return "aim_at";
+            case StepType::Shoot: return "shoot";
+            default: return "unknown";
+        }
+    }
+
+    struct TargetSpec {
+        int m_Kind = 0; // 0 = none, 1 = fixed point, 2 = actor id, 3 = actor name
+        SVector3 m_Point{};
+        uint64_t m_ActorId = 0;
+        std::string m_ActorName;
+        float m_HeightOffset = 1.60f;
+        std::string m_Part = "head";
+
+        bool IsSet() const {
+            return m_Kind != 0;
+        }
+    };
+
+    struct Step {
+        StepType m_Type = StepType::Wait;
+
+        // Key / MouseButton / MouseMove / Wait
+        std::string m_Key;
+        std::string m_Action;
+        std::string m_Button = "left";
+        int64_t m_HoldMs = 80;
+        bool m_HasAbsolute = false;
+        double m_X = 0.0;
+        double m_Y = 0.0;
+        double m_Dx = 0.0;
+        double m_Dy = 0.0;
+        int m_WheelDelta = 120;
+        int64_t m_WaitMs = 0;
+
+        // WalkTo
+        float m_Tx = 0.0f;
+        float m_Ty = 0.0f;
+        float m_Tz = 0.0f;
+        bool m_HasZ = false;
+        float m_Tolerance = 0.6f;
+        bool m_Run = false;
+        bool m_TeleportIfStuck = false;
+        bool m_UsePathfinding = false;
+
+        // AimAt / Shoot
+        TargetSpec m_Target;
+        float m_ToleranceDeg = 0.7f;
+        int64_t m_TimeoutMs = 0;
+
+        // Shoot
+        bool m_UseAim = true;
+        int m_Rounds = 1;
+        int64_t m_GapMs = 160;
+        int64_t m_AimSettleMs = 250;
+    };
+
+    struct StepState {
+        bool m_Initialized = false;
+        int m_Stage = 0;
+        int m_Phase = 0; // 0 = decide/send, 1 = waiting for camera to settle
+        int m_WaitFrames = 0;
+        uint64_t m_PhaseAt = 0;
+        uint64_t m_DeadlineAt = 0;
+        uint64_t m_NextFireAt = 0;
+        uint64_t m_AnchorAt = 0;
+        uint64_t m_NextStuckCheck = 0;
+        float m_PrevYaw = 0.0f;
+        float m_PrevPitch = 0.0f;
+        float m_GainX = 0.0688f;
+        float m_GainY = 0.0688f;
+        int m_LastDx = 0;
+        int m_LastDy = 0;
+        SVector3 m_AnchorPos{};
+        int m_StuckTries = 0;
+        int m_UnstickFrames = 0;
+        int m_StrafeDir = 1;
+        bool m_WDown = false;
+        bool m_ShiftDown = false;
+        bool m_StrafeDown = false;
+        bool m_LmbDown = false;
+        bool m_RmbDown = false;
+        int m_RoundsDone = 0;
+        int m_ForegroundFails = 0;
+        // Pathfinding waypoints for walk_xyz (computed on the game thread when the step starts).
+        std::vector<SVector3> m_PathPoints;
+        size_t m_PathIndex = 0;
+        bool m_PathReady = false;
+        int m_PathGenerationMs = 0;
+        // Smooth turn controller state (per-frame).
+        uint64_t m_LastTickAt = 0;
+        float m_AccX = 0.0f;
+        float m_AccY = 0.0f;
+        float m_LastYaw = 0.0f;
+        float m_LastPitch = 0.0f;
+        bool m_HaveLastView = false;
+        float m_CalibYawExpected = 0.0f;
+        float m_CalibYawMeasured = 0.0f;
+        float m_CalibPitchExpected = 0.0f;
+        float m_CalibPitchMeasured = 0.0f;
+        uint64_t m_CalibStartedAt = 0;
+    };
+
+    // -------------------------------------------------------------------------
+    // Smooth camera turning
+    // -------------------------------------------------------------------------
+    // Instead of injecting one large mouse delta and waiting for the camera to settle,
+    // the controllers below emit small mouse deltas every frame, proportional to the
+    // remaining angular error (time-based exponential approach with a per-frame speed
+    // cap). That produces a continuous, human-like camera turn and lets the player keep
+    // walking while the view pans. Sensitivity (degrees per mouse count) is estimated
+    // lazily every 250 ms from the rotation actually produced vs. the rotation expected
+    // from the injected counts, so it self-calibrates for zoom/aim sensitivity.
+
+    float FrameDeltaSeconds(StepState& p_State, const uint64_t p_Now) {
+        float s_Dt = p_State.m_LastTickAt != 0 ? static_cast<float>(p_Now - p_State.m_LastTickAt) / 1000.0f : 0.011f;
+        p_State.m_LastTickAt = p_Now;
+        return ClampF(s_Dt, 0.001f, 0.08f);
+    }
+
+    void UpdateSmoothCalibration(StepState& p_State, const CameraView& p_Camera, const uint64_t p_Now) {
+        if (!p_State.m_HaveLastView) {
+            p_State.m_HaveLastView = true;
+            p_State.m_LastYaw = p_Camera.YawDeg;
+            p_State.m_LastPitch = p_Camera.PitchDeg;
+            p_State.m_CalibStartedAt = p_Now;
+            return;
+        }
+        p_State.m_CalibYawMeasured += WrapDeg(p_Camera.YawDeg - p_State.m_LastYaw);
+        p_State.m_CalibPitchMeasured += p_Camera.PitchDeg - p_State.m_LastPitch;
+        p_State.m_LastYaw = p_Camera.YawDeg;
+        p_State.m_LastPitch = p_Camera.PitchDeg;
+
+        if (p_Now - p_State.m_CalibStartedAt < 250) {
+            return;
+        }
+        if (std::abs(p_State.m_CalibYawExpected) >= 2.5f) {
+            const float s_Ratio = p_State.m_CalibYawMeasured / p_State.m_CalibYawExpected;
+            if (s_Ratio > 0.35f && s_Ratio < 2.8f) {
+                p_State.m_GainX = ClampF(p_State.m_GainX * (0.85f + 0.15f * s_Ratio), 0.02f, 0.25f);
+            }
+        }
+        if (std::abs(p_State.m_CalibPitchExpected) >= 2.5f) {
+            const float s_Ratio = p_State.m_CalibPitchMeasured / p_State.m_CalibPitchExpected;
+            if (s_Ratio > 0.35f && s_Ratio < 2.8f) {
+                p_State.m_GainY = ClampF(p_State.m_GainY * (0.85f + 0.15f * s_Ratio), 0.02f, 0.25f);
+            }
+        }
+        p_State.m_CalibYawExpected = 0.0f;
+        p_State.m_CalibYawMeasured = 0.0f;
+        p_State.m_CalibPitchExpected = 0.0f;
+        p_State.m_CalibPitchMeasured = 0.0f;
+        p_State.m_CalibStartedAt = p_Now;
+    }
+
+    // Injects one smooth mouse step for the requested camera rotation (degrees, positive
+    // = counter-clockwise yaw / upward pitch). Fractional mouse counts are accumulated so
+    // slow pans still move in single-count increments instead of stalling.
+    void InjectSmoothTurn(StepState& p_State, const float p_YawStepDeg, const float p_PitchStepDeg, const int p_MaxCounts) {
+        const float s_InvGainX = 1.0f / (std::max)(p_State.m_GainX, 0.01f);
+        const float s_InvGainY = 1.0f / (std::max)(p_State.m_GainY, 0.01f);
+        // Positive mouse dx turns right (decreasing yaw); positive dy looks down (decreasing pitch).
+        p_State.m_AccX += -p_YawStepDeg * s_InvGainX;
+        p_State.m_AccY += -p_PitchStepDeg * s_InvGainY;
+        int s_Dx = static_cast<int>(std::trunc(p_State.m_AccX));
+        int s_Dy = static_cast<int>(std::trunc(p_State.m_AccY));
+        p_State.m_AccX -= static_cast<float>(s_Dx);
+        p_State.m_AccY -= static_cast<float>(s_Dy);
+        s_Dx = (std::max)(-p_MaxCounts, (std::min)(p_MaxCounts, s_Dx));
+        s_Dy = (std::max)(-p_MaxCounts, (std::min)(p_MaxCounts, s_Dy));
+        if (s_Dx == 0 && std::abs(p_YawStepDeg) > 0.001f) {
+            s_Dx = p_YawStepDeg > 0.0f ? -1 : 1;
+            p_State.m_AccX = 0.0f;
+        }
+        if (s_Dy == 0 && std::abs(p_PitchStepDeg) > 0.001f) {
+            s_Dy = p_PitchStepDeg > 0.0f ? -1 : 1;
+            p_State.m_AccY = 0.0f;
+        }
+        if (s_Dx != 0 || s_Dy != 0) {
+            InputTools::InjectMouseMoveRelative(s_Dx, s_Dy);
+            p_State.m_CalibYawExpected += -static_cast<float>(s_Dx) * p_State.m_GainX;
+            p_State.m_CalibPitchExpected += -static_cast<float>(s_Dy) * p_State.m_GainY;
+        }
+    }
+
+    struct Job {
+        uint64_t m_Id = 0;
+        std::string m_Name;
+        std::vector<Step> m_Steps;
+        size_t m_Index = 0;
+        std::string m_State = "idle";
+        std::string m_Error;
+        std::string m_Message;
+        uint64_t m_StartedAt = 0;
+        uint64_t m_FinishedAt = 0;
+        std::vector<nlohmann::json> m_Results;
+        StepState m_StateData;
+    };
+
+    Job g_Job;
+    uint64_t g_NextJobId = 1;
+
+    float PartHeight(const std::string& p_Part) {
+        if (p_Part == "feet" || p_Part == "foot") return 0.0f;
+        if (p_Part == "center" || p_Part == "body") return 0.85f;
+        if (p_Part == "torso" || p_Part == "chest") return 1.20f;
+        if (p_Part == "head" || p_Part == "eyes" || p_Part == "face") return 1.62f;
+        throw ToolArgs::Error("Unknown actor target 'part': '" + p_Part + "'. Use head, torso, center, or feet.");
+    }
+
+    TargetSpec ParseTarget(const nlohmann::json& p_Obj, const bool p_Required) {
+        TargetSpec s_Target;
+        const bool s_HasX = ToolArgs::Has(p_Obj, "x");
+        const bool s_HasY = ToolArgs::Has(p_Obj, "y");
+        const bool s_HasZ = ToolArgs::Has(p_Obj, "z");
+        if (s_HasX || s_HasY || s_HasZ) {
+            if (!(s_HasX && s_HasY && s_HasZ)) {
+                throw ToolArgs::Error("Target coordinates require all of 'x', 'y', and 'z'.");
+            }
+            s_Target.m_Kind = 1;
+            s_Target.m_Point = SVector3(
+                static_cast<float>(ToolArgs::Number(p_Obj, "x", true)),
+                static_cast<float>(ToolArgs::Number(p_Obj, "y", true)),
+                static_cast<float>(ToolArgs::Number(p_Obj, "z", true))
+            );
+            return s_Target;
+        }
+
+        const bool s_HasId = ToolArgs::Has(p_Obj, "actor_id") || ToolArgs::Has(p_Obj, "id");
+        const bool s_HasName = ToolArgs::Has(p_Obj, "actor_name") || ToolArgs::Has(p_Obj, "name");
+        if (s_HasId && s_HasName) {
+            throw ToolArgs::Error("Provide either an actor id or an actor name, not both.");
+        }
+        if (s_HasId) {
+            s_Target.m_Kind = 2;
+            s_Target.m_ActorId = ToolArgs::UInt64(p_Obj, ToolArgs::Has(p_Obj, "actor_id") ? "actor_id" : "id", true);
+        }
+        else if (s_HasName) {
+            s_Target.m_Kind = 3;
+            s_Target.m_ActorName = ToolArgs::String(p_Obj, ToolArgs::Has(p_Obj, "actor_name") ? "actor_name" : "name", true);
+        }
+        else {
+            if (p_Required) {
+                throw ToolArgs::Error("Missing aim target: provide x/y/z, actor_id, or actor_name.");
+            }
+            return s_Target;
+        }
+        s_Target.m_Part = ToolArgs::String(p_Obj, "part", false, "head");
+        s_Target.m_HeightOffset = PartHeight(s_Target.m_Part);
+        return s_Target;
+    }
+
+    Step ParseStep(const nlohmann::json& p_Obj, const char* p_DefaultType = nullptr) {
+        if (!p_Obj.is_object()) {
+            throw ToolArgs::Error("Each sequence step must be a JSON object.");
+        }
+        std::string s_Type = p_DefaultType != nullptr ? std::string(p_DefaultType) : ToolArgs::String(p_Obj, "type", true);
+        std::transform(s_Type.begin(), s_Type.end(), s_Type.begin(), [](const unsigned char p_Char) { return static_cast<char>(std::tolower(p_Char)); });
+
+        Step s_Step;
+        if (s_Type == "key" || s_Type == "press_key") {
+            s_Step.m_Type = StepType::Key;
+            s_Step.m_Key = ToolArgs::String(p_Obj, "key", true);
+            s_Step.m_Action = ToolArgs::String(p_Obj, "action", false, "press");
+            s_Step.m_HoldMs = ToolArgs::ClampedInt(p_Obj, "hold_ms", 80, 0, 10000);
+            if (s_Step.m_Action != "press" && s_Step.m_Action != "down" && s_Step.m_Action != "up") {
+                throw ToolArgs::Error("Key step 'action' must be press, down, or up.");
+            }
+            return s_Step;
+        }
+        if (s_Type == "mousemove" || s_Type == "move_mouse") {
+            s_Step.m_Type = StepType::MouseMove;
+            if (ToolArgs::Has(p_Obj, "x") || ToolArgs::Has(p_Obj, "y")) {
+                s_Step.m_HasAbsolute = true;
+                s_Step.m_X = ToolArgs::Number(p_Obj, "x", false, 0.0);
+                s_Step.m_Y = ToolArgs::Number(p_Obj, "y", false, 0.0);
+            }
+            else {
+                s_Step.m_Dx = ToolArgs::Number(p_Obj, "dx", false, 0.0);
+                s_Step.m_Dy = ToolArgs::Number(p_Obj, "dy", false, 0.0);
+            }
+            return s_Step;
+        }
+        if (s_Type == "mousebutton" || s_Type == "mouse_button") {
+            s_Step.m_Type = StepType::MouseButton;
+            s_Step.m_Button = ToolArgs::String(p_Obj, "button", false, "left");
+            s_Step.m_Action = ToolArgs::String(p_Obj, "action", false, "click");
+            s_Step.m_HoldMs = ToolArgs::ClampedInt(p_Obj, "hold_ms", 70, 0, 10000);
+            s_Step.m_HasAbsolute = ToolArgs::Has(p_Obj, "x") && ToolArgs::Has(p_Obj, "y");
+            if (s_Step.m_HasAbsolute) {
+                s_Step.m_X = ToolArgs::Number(p_Obj, "x", true);
+                s_Step.m_Y = ToolArgs::Number(p_Obj, "y", true);
+            }
+            if (s_Step.m_Action != "click" && s_Step.m_Action != "down" && s_Step.m_Action != "up") {
+                throw ToolArgs::Error("Mouse button step 'action' must be click, down, or up.");
+            }
+            return s_Step;
+        }
+        if (s_Type == "mousewheel" || s_Type == "mouse_wheel") {
+            s_Step.m_Type = StepType::MouseWheel;
+            s_Step.m_WheelDelta = static_cast<int>(ToolArgs::ClampedInt(p_Obj, "delta", 120, -12000, 12000));
+            return s_Step;
+        }
+        if (s_Type == "wait") {
+            s_Step.m_Type = StepType::Wait;
+            if (ToolArgs::Has(p_Obj, "ms")) {
+                s_Step.m_WaitMs = ToolArgs::ClampedInt(p_Obj, "ms", 100, 0, 600000);
+            }
+            else {
+                s_Step.m_WaitMs = ToolArgs::ClampedInt(p_Obj, "duration_ms", 100, 0, 600000);
+            }
+            return s_Step;
+        }
+        if (s_Type == "walk_to" || s_Type == "walk_xyz" || s_Type == "walk_to_xyz" || s_Type == "walk_to_pathfind") {
+            const bool s_Pathfind = (s_Type != "walk_to");
+            s_Step.m_Type = s_Pathfind ? StepType::WalkXyz : StepType::WalkTo;
+            s_Step.m_UsePathfinding = s_Pathfind;
+            s_Step.m_Tx = static_cast<float>(ToolArgs::Number(p_Obj, "x", true));
+            s_Step.m_Ty = static_cast<float>(ToolArgs::Number(p_Obj, "y", true));
+            s_Step.m_HasZ = s_Pathfind || ToolArgs::Has(p_Obj, "z");
+            if (s_Step.m_HasZ) {
+                s_Step.m_Tz = static_cast<float>(ToolArgs::Number(p_Obj, "z", true));
+            }
+            const double s_DefaultTolerance = s_Pathfind ? 0.55 : 0.6;
+            s_Step.m_Tolerance = static_cast<float>(ClampF(static_cast<float>(ToolArgs::Number(p_Obj, "tolerance", false, s_DefaultTolerance)), 0.05f, 50.0f));
+            s_Step.m_Run = ToolArgs::Bool(p_Obj, "run", false, false);
+            s_Step.m_TeleportIfStuck = s_Pathfind ? false : ToolArgs::Bool(p_Obj, "teleport_if_stuck", false, false);
+            s_Step.m_TimeoutMs = ToolArgs::ClampedInt(p_Obj, "timeout_ms", s_Pathfind ? 60000 : 30000, 100, 600000);
+            return s_Step;
+        }
+        if (s_Type == "aim_at") {
+            s_Step.m_Type = StepType::AimAt;
+            s_Step.m_Target = ParseTarget(p_Obj, true);
+            s_Step.m_ToleranceDeg = static_cast<float>(ClampF(static_cast<float>(ToolArgs::Number(p_Obj, "tolerance_deg", false, 0.7)), 0.05f, 15.0f));
+            s_Step.m_TimeoutMs = ToolArgs::ClampedInt(p_Obj, "timeout_ms", 5000, 100, 120000);
+            return s_Step;
+        }
+        if (s_Type == "shoot") {
+            s_Step.m_Type = StepType::Shoot;
+            s_Step.m_Target = ParseTarget(p_Obj, false);
+            s_Step.m_UseAim = ToolArgs::Bool(p_Obj, "use_aim", false, true);
+            s_Step.m_Rounds = static_cast<int>(ToolArgs::ClampedInt(p_Obj, "rounds", 1, 1, 100));
+            s_Step.m_HoldMs = ToolArgs::ClampedInt(p_Obj, "hold_ms", 70, 10, 5000);
+            s_Step.m_GapMs = ToolArgs::ClampedInt(p_Obj, "gap_ms", 160, 0, 5000);
+            s_Step.m_AimSettleMs = ToolArgs::ClampedInt(p_Obj, "aim_ms", 250, 0, 5000);
+            s_Step.m_ToleranceDeg = static_cast<float>(ClampF(static_cast<float>(ToolArgs::Number(p_Obj, "tolerance_deg", false, 0.8)), 0.05f, 15.0f));
+            const int64_t s_DefaultTimeout =
+                4000 + (s_Step.m_Target.IsSet() ? 5000 : 0) + s_Step.m_Rounds * (s_Step.m_HoldMs + s_Step.m_GapMs);
+            s_Step.m_TimeoutMs = ToolArgs::ClampedInt(p_Obj, "timeout_ms", s_DefaultTimeout, 100, 600000);
+            return s_Step;
+        }
+        throw ToolArgs::Error("Unknown sequence step type: '" + s_Type + "'. Supported: key, mousemove, mousebutton, mousewheel, wait, walk_to, walk_xyz, aim_at, shoot.");
+    }
+
+    ZActor* FindActorById(const uint64_t p_Id) {
+        if (!Globals::ActorManager) {
+            return nullptr;
+        }
+        for (const auto& s_Entry : Globals::ActorManager->m_activatedActors) {
+            ZActor* s_Actor = s_Entry.m_pInterfaceRef;
+            if (!s_Actor) continue;
+            ZEntityRef s_Ref;
+            s_Actor->GetID(s_Ref);
+            if (s_Ref && s_Ref->GetType() && s_Ref->GetType()->m_nEntityID == p_Id) {
+                return s_Actor;
+            }
+        }
+        return nullptr;
+    }
+
+    ZActor* FindActorByName(const std::string& p_Name) {
+        if (!Globals::ActorManager) {
+            return nullptr;
+        }
+        auto s_Lower = [](std::string p_Value) {
+            std::transform(p_Value.begin(), p_Value.end(), p_Value.begin(), [](const unsigned char p_Char) { return static_cast<char>(std::tolower(p_Char)); });
+            return p_Value;
+        };
+        const std::string s_Wanted = s_Lower(p_Name);
+        ZActor* s_Partial = nullptr;
+        for (const auto& s_Entry : Globals::ActorManager->m_activatedActors) {
+            ZActor* s_Actor = s_Entry.m_pInterfaceRef;
+            if (!s_Actor) continue;
+            const std::string s_ActorName = std::string(s_Actor->m_sActorName.c_str(), s_Actor->m_sActorName.size());
+            const std::string s_LowerName = s_Lower(s_ActorName);
+            if (s_LowerName == s_Wanted) {
+                return s_Actor;
+            }
+            if (s_Partial == nullptr && s_LowerName.find(s_Wanted) != std::string::npos) {
+                s_Partial = s_Actor;
+            }
+        }
+        return s_Partial;
+    }
+
+    bool ResolveTarget(const TargetSpec& p_Target, SVector3& p_Point) {
+        if (p_Target.m_Kind == 1) {
+            p_Point = p_Target.m_Point;
+            return true;
+        }
+        ZActor* s_Actor = p_Target.m_Kind == 2 ? FindActorById(p_Target.m_ActorId) : FindActorByName(p_Target.m_ActorName);
+        if (!s_Actor) {
+            return false;
+        }
+        ZEntityRef s_ActorRef;
+        s_Actor->GetID(s_ActorRef);
+        if (!s_ActorRef) {
+            return false;
+        }
+        ZSpatialEntity* s_Spatial = s_ActorRef.QueryInterface<ZSpatialEntity>();
+        if (!s_Spatial) {
+            return false;
+        }
+        const SMatrix s_Matrix = s_Spatial->GetObjectToWorldMatrix();
+        p_Point = SVector3(s_Matrix.Trans.x, s_Matrix.Trans.y, s_Matrix.Trans.z + p_Target.m_HeightOffset);
+        return true;
+    }
+
+    bool GetPlayerSpatial(ZSpatialEntity*& p_Spatial, SVector3& p_Position) {
+        auto s_Local = SDK()->GetLocalPlayer();
+        if (!s_Local || !s_Local.m_pInterfaceRef) {
+            return false;
+        }
+        p_Spatial = s_Local.m_entityRef.QueryInterface<ZSpatialEntity>();
+        if (!p_Spatial) {
+            return false;
+        }
+        const SMatrix s_Matrix = p_Spatial->GetObjectToWorldMatrix();
+        p_Position = SVector3(s_Matrix.Trans.x, s_Matrix.Trans.y, s_Matrix.Trans.z);
+        return true;
+    }
+
+    bool TeleportPlayerRaw(const SVector3& p_Target) {
+        ZSpatialEntity* s_Spatial = nullptr;
+        SVector3 s_Pos{};
+        if (!GetPlayerSpatial(s_Spatial, s_Pos)) {
+            return false;
+        }
+        SMatrix s_Matrix = s_Spatial->GetObjectToWorldMatrix();
+        s_Matrix.Trans.x = p_Target.x;
+        s_Matrix.Trans.y = p_Target.y;
+        s_Matrix.Trans.z = p_Target.z;
+        s_Spatial->SetObjectToWorldMatrixFromEditor(s_Matrix);
+        return true;
+    }
+
+    bool IsPaused() {
+        return Globals::GameTimeManager && Globals::GameTimeManager->m_bPaused;
+    }
+
+    void ReleaseMoveKeys(StepState& p_State) {
+        if (p_State.m_WDown) {
+            InputTools::InjectKey("w", false);
+            p_State.m_WDown = false;
+        }
+        if (p_State.m_ShiftDown) {
+            InputTools::InjectKey("shift", false);
+            p_State.m_ShiftDown = false;
+        }
+        if (p_State.m_StrafeDown) {
+            InputTools::InjectKey(p_State.m_StrafeDir > 0 ? "d" : "a", false);
+            p_State.m_StrafeDown = false;
+        }
+    }
+
+    void ReleaseShootButtons(StepState& p_State) {
+        if (p_State.m_LmbDown) {
+            InputTools::InjectMouseButton("left", false);
+            p_State.m_LmbDown = false;
+        }
+        if (p_State.m_RmbDown) {
+            InputTools::InjectMouseButton("right", false);
+            p_State.m_RmbDown = false;
+        }
+    }
+
+    struct TickResult {
+        bool m_Done = false;
+        bool m_Failed = false;
+        std::string m_Error;
+        nlohmann::json m_Result;
+    };
+
+    TickResult Fail(const std::string& p_Error) {
+        TickResult s_Result;
+        s_Result.m_Failed = true;
+        s_Result.m_Error = p_Error;
+        return s_Result;
+    }
+
+    TickResult Done(const nlohmann::json& p_Result = nlohmann::json::object()) {
+        TickResult s_Result;
+        s_Result.m_Done = true;
+        s_Result.m_Result = p_Result;
+        return s_Result;
+    }
+
+    TickResult Running() {
+        return {};
+    }
+
+    struct AimStepResult {
+        bool m_Done = false;
+        bool m_Failed = false;
+        std::string m_Error;
+        float m_YawError = 0.0f;
+        float m_PitchError = 0.0f;
+    };
+
+    AimStepResult AimControllerTick(StepState& p_State, const SVector3& p_Target, const float p_ToleranceDeg, const uint64_t p_Now) {
+        AimStepResult s_Result;
+        CameraView s_Camera;
+        if (!GetCameraView(s_Camera)) {
+            s_Result.m_Failed = true;
+            s_Result.m_Error = "No active camera is available.";
+            return s_Result;
+        }
+        const float s_Dt = FrameDeltaSeconds(p_State, p_Now);
+        UpdateSmoothCalibration(p_State, s_Camera, p_Now);
+
+        SVector3 s_Direction = p_Target - s_Camera.Position;
+        const float s_Distance = s_Direction.Length();
+        if (!(s_Distance > 0.05f)) {
+            s_Result.m_Failed = true;
+            s_Result.m_Error = "Aim target is too close to the camera.";
+            return s_Result;
+        }
+        s_Direction = s_Direction / s_Distance;
+
+        const float s_DesiredYaw = std::atan2f(s_Direction.y, s_Direction.x) * c_Rad2Deg;
+        const float s_DesiredPitch = std::asinf(ClampF(s_Direction.z, -1.0f, 1.0f)) * c_Rad2Deg;
+        const float s_YawError = WrapDeg(s_DesiredYaw - s_Camera.YawDeg);
+        const float s_PitchError = s_DesiredPitch - s_Camera.PitchDeg;
+        s_Result.m_YawError = s_YawError;
+        s_Result.m_PitchError = s_PitchError;
+
+        if (std::abs(s_YawError) <= p_ToleranceDeg && std::abs(s_PitchError) <= p_ToleranceDeg) {
+            p_State.m_AccX = 0.0f;
+            p_State.m_AccY = 0.0f;
+            s_Result.m_Done = true;
+            return s_Result;
+        }
+
+        // Smooth per-frame exponential approach: each frame turn a fraction
+        // (1 - e^(-dt/tau)) of the remaining error, capped at 400 deg/s. The camera
+        // pans continuously instead of making one big jump and waiting to settle.
+        constexpr float s_Tau = 0.055f;
+        constexpr float s_MaxSpeedDegPerSec = 400.0f;
+        const float s_Alpha = 1.0f - std::exp(-s_Dt / s_Tau);
+        const float s_MaxStep = s_MaxSpeedDegPerSec * s_Dt;
+        const float s_YawStep = ClampF(s_YawError * s_Alpha, -s_MaxStep, s_MaxStep);
+        const float s_PitchStep = ClampF(s_PitchError * s_Alpha, -s_MaxStep, s_MaxStep);
+        InjectSmoothTurn(p_State, s_YawStep, s_PitchStep, 48);
+        return s_Result;
+    }
+
+    TickResult TickWalk(Step& p_Step, StepState& p_State, const uint64_t p_Now) {
+        if (p_State.m_Stage == 0) {
+            p_State.m_Stage = 1;
+            p_State.m_DeadlineAt = p_Now + static_cast<uint64_t>(p_Step.m_TimeoutMs);
+            ZSpatialEntity* s_Spatial = nullptr;
+            SVector3 s_Pos{};
+            if (!GetPlayerSpatial(s_Spatial, s_Pos)) {
+                return Fail("No local player is available right now.");
+            }
+            p_State.m_AnchorPos = s_Pos;
+            p_State.m_AnchorAt = p_Now;
+            p_State.m_NextStuckCheck = p_Now + 1200;
+        }
+
+        if (IsPaused()) {
+            return Fail("The game is paused; unpause it with set_paused(false) before walking.");
+        }
+
+        ZSpatialEntity* s_Spatial = nullptr;
+        SVector3 s_Position{};
+        if (!GetPlayerSpatial(s_Spatial, s_Position)) {
+            return Fail("No local player is available right now.");
+        }
+
+        // ----- Pathfinding walk (walk_xyz): follow reasoning-grid waypoints -----
+        SVector3 s_SteerTarget(p_Step.m_Tx, p_Step.m_Ty, p_Step.m_Tz);
+        bool s_IsFinalTarget = true;
+        if (p_Step.m_UsePathfinding) {
+            if (!p_State.m_PathReady) {
+                std::vector<SVector3> s_Path;
+                std::string s_PathError;
+                const uint64_t s_PathStart = GetTickCount64();
+                if (!Pathfinding::FindPath(s_Position, SVector3(p_Step.m_Tx, p_Step.m_Ty, p_Step.m_Tz), s_Path, &s_PathError)) {
+                    return Fail("Pathfinding failed: " + s_PathError);
+                }
+                p_State.m_PathPoints = std::move(s_Path);
+                p_State.m_PathIndex = 0;
+                p_State.m_PathReady = true;
+                p_State.m_PathGenerationMs = static_cast<int>(GetTickCount64() - s_PathStart);
+                // Restart the stuck timer from the moment the path is ready.
+                p_State.m_AnchorPos = s_Position;
+                p_State.m_AnchorAt = p_Now;
+                p_State.m_NextStuckCheck = p_Now + 1200;
+            }
+            // Advance past intermediate waypoints once we are close to them OR once they
+            // are behind us relative to the direction of travel (so skipped/smoothed corners
+            // never cause orbiting around an unticked waypoint).
+            const float s_AdvanceRadius = (std::max)(0.55f, p_Step.m_Tolerance * 1.1f);
+            while (p_State.m_PathIndex + 1 < p_State.m_PathPoints.size()) {
+                const SVector3& s_Waypoint = p_State.m_PathPoints[p_State.m_PathIndex];
+                const SVector3& s_Next = p_State.m_PathPoints[p_State.m_PathIndex + 1];
+                const float s_Wx = s_Waypoint.x - s_Position.x;
+                const float s_Wy = s_Waypoint.y - s_Position.y;
+                const float s_WDist = std::sqrt(s_Wx * s_Wx + s_Wy * s_Wy);
+                const bool s_SameFloor = std::abs(s_Waypoint.z - s_Position.z) <= 1.5f;
+                bool s_Passed = s_SameFloor && s_WDist <= s_AdvanceRadius;
+                if (!s_Passed && s_SameFloor && s_WDist > 0.01f) {
+                    const float s_Nx = s_Next.x - s_Waypoint.x;
+                    const float s_Ny = s_Next.y - s_Waypoint.y;
+                    const float s_NLen = std::sqrt(s_Nx * s_Nx + s_Ny * s_Ny);
+                    if (s_NLen > 0.01f) {
+                        const float s_Dot = (s_Wx * s_Nx + s_Wy * s_Ny) / (s_WDist * s_NLen);
+                        s_Passed = s_Dot < -0.25f;
+                    }
+                }
+                if (s_Passed) {
+                    ++p_State.m_PathIndex;
+                }
+                else {
+                    break;
+                }
+            }
+            // Finishing near the final path point counts as reached even if some intermediate
+            // node was skipped without being touched.
+            {
+                const SVector3& s_Last = p_State.m_PathPoints.back();
+                const float s_LastH = std::hypot(s_Last.x - s_Position.x, s_Last.y - s_Position.y);
+                if (s_LastH <= p_Step.m_Tolerance && std::abs(s_Last.z - s_Position.z) <= 1.5f) {
+                    p_State.m_PathIndex = p_State.m_PathPoints.size() - 1;
+                }
+            }
+            // Look ahead along the path (up to ~2.5-3.2 m) so corners are rounded in a
+            // single smooth arc instead of turning toward every grid node.
+            const float s_Lookahead = p_Step.m_Run ? 3.2f : 2.4f;
+            size_t s_SteerIndex = p_State.m_PathIndex;
+            for (size_t s_I = p_State.m_PathIndex + 1; s_I < p_State.m_PathPoints.size(); ++s_I) {
+                const SVector3& s_Point = p_State.m_PathPoints[s_I];
+                if (std::hypot(s_Point.x - s_Position.x, s_Point.y - s_Position.y) <= s_Lookahead) {
+                    s_SteerIndex = s_I;
+                }
+                else {
+                    break;
+                }
+            }
+            s_SteerTarget = p_State.m_PathPoints[s_SteerIndex];
+            s_IsFinalTarget = (p_State.m_PathIndex + 1 >= p_State.m_PathPoints.size());
+        }
+
+        const float s_DxT = s_SteerTarget.x - s_Position.x;
+        const float s_DyT = s_SteerTarget.y - s_Position.y;
+        const float s_Dist2D = std::sqrt(s_DxT * s_DxT + s_DyT * s_DyT);
+        const float s_Dz = p_Step.m_Tz - s_Position.z;
+
+        if (s_IsFinalTarget && s_Dist2D <= p_Step.m_Tolerance) {
+            ReleaseMoveKeys(p_State);
+            if (p_Step.m_HasZ && std::abs(s_Dz) > (std::max)(1.0f, p_Step.m_Tolerance * 2.0f)) {
+                return Fail(
+                    "Reached the target X/Y (" + std::to_string(s_Position.x) + ", " + std::to_string(s_Position.y) +
+                    ") but Z differs by " + std::to_string(s_Dz) + " m from the requested " + std::to_string(p_Step.m_Tz) +
+                    ". The target is probably on another floor; walk to stairs/waypoints or use a different target."
+                );
+            }
+            nlohmann::json s_Done = {
+                { "reached", true },
+                { "position", VecJson(s_Position) },
+                { "distance_2d", s_Dist2D },
+                { "teleported", false },
+                { "stuck_attempts", p_State.m_StuckTries }
+            };
+            if (p_Step.m_UsePathfinding) {
+                const SVector3& s_LastPoint = p_State.m_PathPoints.back();
+                const float s_FinalToRequested = std::hypot(s_LastPoint.x - p_Step.m_Tx, s_LastPoint.y - p_Step.m_Ty);
+                s_Done["pathfinding"] = true;
+                s_Done["path_waypoints"] = static_cast<int>(p_State.m_PathPoints.size());
+                s_Done["path_waypoint_index"] = static_cast<int>(p_State.m_PathIndex);
+                s_Done["path_plan_ms"] = p_State.m_PathGenerationMs;
+                // If the requested spot is not walkable, the path ends at the nearest grid node.
+                s_Done["snapped_to_node"] = s_FinalToRequested > (std::max)(0.25f, p_Step.m_Tolerance * 1.5f);
+                s_Done["distance_to_requested_xy"] = s_FinalToRequested;
+                s_Done["path_last_point"] = VecJson(s_LastPoint);
+            }
+            return Done(s_Done);
+        }
+
+        if (!InputTools::EnsureForeground(true)) {
+            if (++p_State.m_ForegroundFails > 60) {
+                return Fail("The game window could not be brought to the foreground; cannot inject movement input.");
+            }
+            return Running();
+        }
+        p_State.m_ForegroundFails = 0;
+
+        if (p_State.m_UnstickFrames > 0) {
+            --p_State.m_UnstickFrames;
+            if (p_State.m_UnstickFrames == 0) {
+                if (p_State.m_StrafeDown) {
+                    InputTools::InjectKey(p_State.m_StrafeDir > 0 ? "d" : "a", false);
+                    p_State.m_StrafeDown = false;
+                }
+                p_State.m_AnchorPos = s_Position;
+                p_State.m_AnchorAt = p_Now;
+                p_State.m_NextStuckCheck = p_Now + 1200;
+            }
+            return Running();
+        }
+
+        CameraView s_Camera;
+        if (!GetCameraView(s_Camera)) {
+            return Fail("No active camera is available.");
+        }
+        const float s_Dt = FrameDeltaSeconds(p_State, p_Now);
+        UpdateSmoothCalibration(p_State, s_Camera, p_Now);
+
+        const float s_DesiredYaw = std::atan2f(s_DyT, s_DxT) * c_Rad2Deg;
+        const float s_YawError = WrapDeg(s_DesiredYaw - s_Camera.YawDeg);
+
+        // Smooth continuous steering: pan toward the steering point every frame (tau 55 ms,
+        // capped at 420 deg/s) while still holding W, so the camera turns fluidly and corners
+        // are rounded rather than the old turn-stop-walk stutter.
+        constexpr float s_Tau = 0.055f;
+        constexpr float s_MaxSpeedDegPerSec = 420.0f;
+        const float s_Alpha = 1.0f - std::exp(-s_Dt / s_Tau);
+        const float s_MaxStep = s_MaxSpeedDegPerSec * s_Dt;
+        const float s_YawStep = ClampF(s_YawError * s_Alpha, -s_MaxStep, s_MaxStep);
+        InjectSmoothTurn(p_State, s_YawStep, 0.0f, 64);
+
+        // Keep walking while roughly facing the steering point; pause movement only for
+        // sharp direction reversals (hysteresis avoids rapid start/stop toggling).
+        if (!p_State.m_WDown) {
+            if (std::abs(s_YawError) <= 35.0f) {
+                InputTools::InjectKey("w", true);
+                p_State.m_WDown = true;
+            }
+        }
+        else if (std::abs(s_YawError) > 50.0f) {
+            InputTools::InjectKey("w", false);
+            p_State.m_WDown = false;
+        }
+        if (p_Step.m_Run && !p_State.m_ShiftDown) {
+            InputTools::InjectKey("shift", true);
+            p_State.m_ShiftDown = true;
+        }
+        else if (!p_Step.m_Run && p_State.m_ShiftDown) {
+            InputTools::InjectKey("shift", false);
+            p_State.m_ShiftDown = false;
+        }
+
+        if (p_Now >= p_State.m_NextStuckCheck) {
+            if (p_State.m_WDown) {
+                const float s_Moved = std::hypot(s_Position.x - p_State.m_AnchorPos.x, s_Position.y - p_State.m_AnchorPos.y);
+                if (s_Moved < 0.25f && s_Dist2D > p_Step.m_Tolerance + 0.5f) {
+                    ++p_State.m_StuckTries;
+                    if (p_Step.m_TeleportIfStuck && p_State.m_StuckTries >= 3) {
+                        ReleaseMoveKeys(p_State);
+                        if (!TeleportPlayerRaw(SVector3(p_Step.m_Tx, p_Step.m_Ty, p_Step.m_HasZ ? p_Step.m_Tz : s_Position.z))) {
+                            return Fail("Stuck and teleport fallback failed (no local player spatial).");
+                        }
+                        return Done({
+                            { "reached", true },
+                            { "teleported", true },
+                            { "stuck_attempts", p_State.m_StuckTries },
+                            { "position", VecJson(SVector3(p_Step.m_Tx, p_Step.m_Ty, p_Step.m_HasZ ? p_Step.m_Tz : s_Position.z)) }
+                        });
+                    }
+                    if (p_State.m_StuckTries >= 4) {
+                        ReleaseMoveKeys(p_State);
+                        if (p_Step.m_UsePathfinding) {
+                            const SVector3& s_Waypoint = p_State.m_PathPoints[p_State.m_PathIndex];
+                            return Fail(
+                                "Stuck while pathfinding near waypoint " + std::to_string(p_State.m_PathIndex + 1) + "/" +
+                                std::to_string(p_State.m_PathPoints.size()) + " at (" + std::to_string(s_Waypoint.x) + ", " +
+                                std::to_string(s_Waypoint.y) + ", " + std::to_string(s_Waypoint.z) +
+                                "); a dynamic obstacle (NPC, closed door, car) may be blocking the grid path. "
+                                "Wait/move a little and retry, or walk_path with manual waypoints."
+                            );
+                        }
+                        return Fail(
+                            "Stuck while walking (no progress for several seconds; the path is probably blocked). "
+                            "Use walk_to_xyz (reasoning-grid pathfinding) or walk_path with intermediate waypoints."
+                        );
+                    }
+                    ReleaseMoveKeys(p_State);
+                    p_State.m_StrafeDir = (p_State.m_StuckTries % 2 == 1) ? 1 : -1;
+                    InputTools::InjectKey(p_State.m_StrafeDir > 0 ? "d" : "a", true);
+                    p_State.m_StrafeDown = true;
+                    p_State.m_UnstickFrames = 36;
+                }
+            }
+            p_State.m_AnchorPos = s_Position;
+            p_State.m_AnchorAt = p_Now;
+            p_State.m_NextStuckCheck = p_Now + 1200;
+        }
+
+        return Running();
+    }
+
+    TickResult TickAim(Step& p_Step, StepState& p_State, const uint64_t p_Now) {
+        if (p_State.m_Stage == 0) {
+            p_State.m_Stage = 1;
+            p_State.m_DeadlineAt = p_Now + static_cast<uint64_t>(p_Step.m_TimeoutMs);
+        }
+        if (IsPaused()) {
+            return Fail("The game is paused; unpause it with set_paused(false) before aiming.");
+        }
+        if (!InputTools::EnsureForeground(true)) {
+            if (++p_State.m_ForegroundFails > 60) {
+                return Fail("The game window could not be brought to the foreground; cannot inject mouse look.");
+            }
+            return Running();
+        }
+        p_State.m_ForegroundFails = 0;
+
+        SVector3 s_Target{};
+        if (!ResolveTarget(p_Step.m_Target, s_Target)) {
+            return Fail("Aim target actor was not found (it may have despawned or died).");
+        }
+
+        AimStepResult s_Aim = AimControllerTick(p_State, s_Target, p_Step.m_ToleranceDeg, p_Now);
+        if (s_Aim.m_Failed) {
+            return Fail(s_Aim.m_Error);
+        }
+        if (!s_Aim.m_Done) {
+            return Running();
+        }
+
+        CameraView s_Camera;
+        GetCameraView(s_Camera);
+        return Done({
+            { "aligned", true },
+            { "target", VecJson(s_Target) },
+            { "camera_position", VecJson(s_Camera.Position) },
+            { "camera_forward", VecJson(s_Camera.Forward) },
+            { "yaw_error_deg", s_Aim.m_YawError },
+            { "pitch_error_deg", s_Aim.m_PitchError },
+            { "tolerance_deg", p_Step.m_ToleranceDeg }
+        });
+    }
+
+    TickResult TickShoot(Step& p_Step, StepState& p_State, const uint64_t p_Now) {
+        if (p_State.m_Stage == 0) {
+            p_State.m_Stage = 1;
+            p_State.m_DeadlineAt = p_Now + static_cast<uint64_t>(p_Step.m_TimeoutMs);
+        }
+        if (IsPaused()) {
+            return Fail("The game is paused; unpause it with set_paused(false) before shooting.");
+        }
+        if (!InputTools::EnsureForeground(true)) {
+            if (++p_State.m_ForegroundFails > 60) {
+                return Fail("The game window could not be brought to the foreground; cannot inject mouse input.");
+            }
+            return Running();
+        }
+        p_State.m_ForegroundFails = 0;
+
+        SVector3 s_Target{};
+        const bool s_HasTarget = p_Step.m_Target.IsSet();
+        if (s_HasTarget && !p_Step.m_UseAim) {
+            // A target without aiming still needs its coordinates for the aim stage.
+            if (!ResolveTarget(p_Step.m_Target, s_Target)) {
+                return Fail("Shoot target actor was not found (it may have despawned or died).");
+            }
+        }
+
+        switch (p_State.m_Stage) {
+            case 1: {
+                // Initial alignment before raising the weapon.
+                if (!s_HasTarget) {
+                    p_State.m_Stage = 2;
+                    return Running();
+                }
+                if (!ResolveTarget(p_Step.m_Target, s_Target)) {
+                    return Fail("Shoot target actor was not found (it may have despawned or died).");
+                }
+                AimStepResult s_Aim = AimControllerTick(p_State, s_Target, p_Step.m_ToleranceDeg, p_Now);
+                if (s_Aim.m_Failed) {
+                    return Fail(s_Aim.m_Error);
+                }
+                if (s_Aim.m_Done) {
+                    p_State.m_Stage = 2;
+                    p_State.m_Phase = 0;
+                }
+                return Running();
+            }
+            case 2: {
+                if (p_Step.m_UseAim && !p_State.m_RmbDown) {
+                    InputTools::InjectMouseButton("right", true);
+                    p_State.m_RmbDown = true;
+                    // Aiming usually zooms the camera, which changes degrees per mouse count;
+                    // reset the calibration window so the smooth controller re-learns it.
+                    p_State.m_CalibYawExpected = 0.0f;
+                    p_State.m_CalibYawMeasured = 0.0f;
+                    p_State.m_CalibPitchExpected = 0.0f;
+                    p_State.m_CalibPitchMeasured = 0.0f;
+                    p_State.m_CalibStartedAt = p_Now;
+                }
+                p_State.m_PhaseAt = p_Now;
+                p_State.m_Stage = 3;
+                return Running();
+            }
+            case 3: {
+                // Keep smoothly fine-tuning during the zoom/settle window instead of
+                // freezing the aim; only proceed to fire when both settled and aligned.
+                const bool s_Settled = p_Now - p_State.m_PhaseAt >= static_cast<uint64_t>(p_Step.m_AimSettleMs);
+                if (s_HasTarget) {
+                    if (!ResolveTarget(p_Step.m_Target, s_Target)) {
+                        return Fail("Shoot target actor was not found while aiming.");
+                    }
+                    AimStepResult s_Aim = AimControllerTick(p_State, s_Target, p_Step.m_ToleranceDeg, p_Now);
+                    if (s_Aim.m_Failed) {
+                        return Fail(s_Aim.m_Error);
+                    }
+                    if (!s_Aim.m_Done || !s_Settled) {
+                        return Running();
+                    }
+                }
+                else if (!s_Settled) {
+                    return Running();
+                }
+                p_State.m_Stage = 4;
+                p_State.m_RoundsDone = 0;
+                p_State.m_NextFireAt = p_Now;
+                return Running();
+            }
+            case 4: {
+                if (p_State.m_RoundsDone >= p_Step.m_Rounds) {
+                    ReleaseShootButtons(p_State);
+                    return Done({
+                        { "rounds_fired", p_State.m_RoundsDone },
+                        { "rounds_requested", p_Step.m_Rounds },
+                        { "used_aim", p_Step.m_UseAim },
+                        { "had_target", s_HasTarget }
+                    });
+                }
+                if (p_State.m_LmbDown) {
+                    if (p_Now - p_State.m_PhaseAt >= static_cast<uint64_t>(p_Step.m_HoldMs)) {
+                        InputTools::InjectMouseButton("left", false);
+                        p_State.m_LmbDown = false;
+                        ++p_State.m_RoundsDone;
+                        p_State.m_NextFireAt = p_Now + static_cast<uint64_t>(p_Step.m_GapMs);
+                    }
+                }
+                else if (p_Now >= p_State.m_NextFireAt) {
+                    InputTools::InjectMouseButton("left", true);
+                    p_State.m_LmbDown = true;
+                    p_State.m_PhaseAt = p_Now;
+                }
+                return Running();
+            }
+            default:
+                return Fail("Internal shoot state error.");
+        }
+    }
+
+    TickResult TickSimpleStep(Step& p_Step, StepState& p_State, const uint64_t p_Now) {
+        switch (p_Step.m_Type) {
+            case StepType::Key: {
+                if (p_State.m_Stage == 0) {
+                    InputTools::EnsureForeground(true);
+                    if (p_Step.m_Action == "down") {
+                        if (!InputTools::InjectKey(p_Step.m_Key, true)) return Fail("Unknown key name: '" + p_Step.m_Key + "'.");
+                        return Done({ { "key", p_Step.m_Key }, { "action", "down" } });
+                    }
+                    if (p_Step.m_Action == "up") {
+                        if (!InputTools::InjectKey(p_Step.m_Key, false)) return Fail("Unknown key name: '" + p_Step.m_Key + "'.");
+                        return Done({ { "key", p_Step.m_Key }, { "action", "up" } });
+                    }
+                    if (!InputTools::InjectKeyTap(p_Step.m_Key, static_cast<uint64_t>(p_Step.m_HoldMs), true)) {
+                        return Fail("Unknown key name: '" + p_Step.m_Key + "'.");
+                    }
+                    p_State.m_Stage = 1;
+                    p_State.m_PhaseAt = p_Now;
+                }
+                if (p_Now - p_State.m_PhaseAt >= static_cast<uint64_t>(p_Step.m_HoldMs)) {
+                    return Done({ { "key", p_Step.m_Key }, { "action", "press" }, { "hold_ms", p_Step.m_HoldMs } });
+                }
+                return Running();
+            }
+            case StepType::MouseMove: {
+                InputTools::EnsureForeground(true);
+                if (p_Step.m_HasAbsolute) {
+                    InputTools::InjectMouseAbsolute(static_cast<int>(std::lround(p_Step.m_X)), static_cast<int>(std::lround(p_Step.m_Y)));
+                    return Done({ { "mode", "absolute_client" }, { "x", p_Step.m_X }, { "y", p_Step.m_Y } });
+                }
+                InputTools::InjectMouseMoveRelative(static_cast<int>(std::lround(p_Step.m_Dx)), static_cast<int>(std::lround(p_Step.m_Dy)));
+                return Done({ { "mode", "relative" }, { "dx", p_Step.m_Dx }, { "dy", p_Step.m_Dy } });
+            }
+            case StepType::MouseButton: {
+                if (p_State.m_Stage == 0) {
+                    InputTools::EnsureForeground(true);
+                    if (p_Step.m_HasAbsolute) {
+                        InputTools::InjectMouseAbsolute(static_cast<int>(std::lround(p_Step.m_X)), static_cast<int>(std::lround(p_Step.m_Y)));
+                    }
+                    if (p_Step.m_Action == "down") {
+                        if (!InputTools::InjectMouseButton(p_Step.m_Button, true)) return Fail("Unknown mouse button: '" + p_Step.m_Button + "'.");
+                        return Done({ { "button", p_Step.m_Button }, { "action", "down" } });
+                    }
+                    if (p_Step.m_Action == "up") {
+                        if (!InputTools::InjectMouseButton(p_Step.m_Button, false)) return Fail("Unknown mouse button: '" + p_Step.m_Button + "'.");
+                        return Done({ { "button", p_Step.m_Button }, { "action", "up" } });
+                    }
+                    if (!InputTools::InjectMouseButton(p_Step.m_Button, true)) return Fail("Unknown mouse button: '" + p_Step.m_Button + "'.");
+                    p_State.m_Stage = 1;
+                    p_State.m_PhaseAt = p_Now;
+                }
+                if (p_Now - p_State.m_PhaseAt >= static_cast<uint64_t>(p_Step.m_HoldMs)) {
+                    InputTools::InjectMouseButton(p_Step.m_Button, false);
+                    return Done({ { "button", p_Step.m_Button }, { "action", "click" }, { "hold_ms", p_Step.m_HoldMs } });
+                }
+                return Running();
+            }
+            case StepType::MouseWheel: {
+                InputTools::EnsureForeground(true);
+                InputTools::InjectMouseWheel(p_Step.m_WheelDelta);
+                return Done({ { "delta", p_Step.m_WheelDelta } });
+            }
+            case StepType::Wait: {
+                if (p_Now - p_State.m_PhaseAt >= static_cast<uint64_t>(p_Step.m_WaitMs)) {
+                    return Done({ { "waited_ms", p_Step.m_WaitMs } });
+                }
+                return Running();
+            }
+            default:
+                return Fail("Internal step dispatch error.");
+        }
+    }
+
+    void BeginStep(Job& p_Job, const uint64_t p_Now) {
+        p_Job.m_StateData = StepState{};
+        p_Job.m_StateData.m_PhaseAt = p_Now;
+        p_Job.m_StateData.m_Phase = 0;
+        if (p_Job.m_Index < p_Job.m_Steps.size()) {
+            p_Job.m_Message = "Running step " + std::to_string(p_Job.m_Index + 1) + "/" + std::to_string(p_Job.m_Steps.size()) +
+                " (" + StepTypeName(p_Job.m_Steps[p_Job.m_Index].m_Type) + ")";
+        }
+    }
+
+    void FailJob(Job& p_Job, const uint64_t p_Now, const std::string& p_Error) {
+        p_Job.m_State = "failed";
+        p_Job.m_Error = p_Error;
+        p_Job.m_Message = "Step " + std::to_string(p_Job.m_Index + 1) + " failed: " + p_Error;
+        p_Job.m_FinishedAt = p_Now;
+        InputTools::ReleaseAll();
+    }
+
+    void FinishStep(Job& p_Job, const uint64_t p_Now, const nlohmann::json& p_Result) {
+        nlohmann::json s_Result = p_Result.is_object() ? p_Result : nlohmann::json::object();
+        if (p_Job.m_Index < p_Job.m_Steps.size()) {
+            s_Result["step_index"] = p_Job.m_Index + 1;
+            s_Result["step_type"] = StepTypeName(p_Job.m_Steps[p_Job.m_Index].m_Type);
+        }
+        p_Job.m_Results.push_back(s_Result);
+        ++p_Job.m_Index;
+        if (p_Job.m_Index >= p_Job.m_Steps.size()) {
+            p_Job.m_State = "done";
+            p_Job.m_Message = "Completed " + std::to_string(p_Job.m_Steps.size()) + " step(s).";
+            p_Job.m_FinishedAt = p_Now;
+            return;
+        }
+        BeginStep(p_Job, p_Now);
+    }
+
+    void StartJob(const std::string& p_Name, std::vector<Step> p_Steps, const uint64_t p_Now) {
+        if (p_Steps.empty()) {
+            throw ToolArgs::Error("No steps to run.");
+        }
+        if (p_Steps.size() > 128) {
+            throw ToolArgs::Error("A sequence may contain at most 128 steps.");
+        }
+        if (g_Job.m_State == "running") {
+            InputTools::ReleaseAll();
+        }
+        g_Job = Job{};
+        g_Job.m_Id = g_NextJobId++;
+        g_Job.m_Name = p_Name;
+        g_Job.m_Steps = std::move(p_Steps);
+        g_Job.m_Index = 0;
+        g_Job.m_State = "running";
+        g_Job.m_StartedAt = p_Now;
+        g_Job.m_Message = "Starting";
+        BeginStep(g_Job, p_Now);
+    }
+
+    nlohmann::json JobStatusJson() {
+        if (g_Job.m_Id == 0 || g_Job.m_State == "idle") {
+            return { { "id", 0 }, { "state", "idle" }, { "message", "No action has been started." } };
+        }
+        const uint64_t s_Now = GetTickCount64();
+        const uint64_t s_End = g_Job.m_FinishedAt != 0 ? g_Job.m_FinishedAt : s_Now;
+        nlohmann::json s_Status = {
+            { "id", g_Job.m_Id },
+            { "name", g_Job.m_Name },
+            { "state", g_Job.m_State },
+            { "message", g_Job.m_Message },
+            { "step_index", g_Job.m_Index < g_Job.m_Steps.size() ? g_Job.m_Index + 1 : g_Job.m_Steps.size() },
+            { "step_count", g_Job.m_Steps.size() },
+            { "elapsed_ms", s_End >= g_Job.m_StartedAt ? s_End - g_Job.m_StartedAt : 0 },
+            { "results", g_Job.m_Results }
+        };
+        if (g_Job.m_Index < g_Job.m_Steps.size()) {
+            s_Status["current_step_type"] = StepTypeName(g_Job.m_Steps[g_Job.m_Index].m_Type);
+        }
+        if (!g_Job.m_Error.empty()) {
+            s_Status["error"] = g_Job.m_Error;
+        }
+        if (!g_Job.m_Results.empty()) {
+            s_Status["result"] = g_Job.m_Results.back();
+        }
+        return s_Status;
+    }
+}
+
+namespace Automation {
+    void Tick(const uint64_t p_NowMs) {
+        if (g_Job.m_State != "running" || g_Job.m_Index >= g_Job.m_Steps.size()) {
+            return;
+        }
+        Step& s_Step = g_Job.m_Steps[g_Job.m_Index];
+        StepState& s_State = g_Job.m_StateData;
+        if (!s_State.m_Initialized) {
+            s_State.m_Initialized = true;
+            s_State.m_PhaseAt = p_NowMs;
+        }
+        if (s_State.m_DeadlineAt != 0 && p_NowMs >= s_State.m_DeadlineAt) {
+            FailJob(
+                g_Job, p_NowMs,
+                "Step '" + std::string(StepTypeName(s_Step.m_Type)) + "' timed out after " + std::to_string(s_Step.m_TimeoutMs) + " ms."
+            );
+            return;
+        }
+
+        TickResult s_Result;
+        switch (s_Step.m_Type) {
+            case StepType::WalkTo:
+            case StepType::WalkXyz: s_Result = TickWalk(s_Step, s_State, p_NowMs); break;
+            case StepType::AimAt: s_Result = TickAim(s_Step, s_State, p_NowMs); break;
+            case StepType::Shoot: s_Result = TickShoot(s_Step, s_State, p_NowMs); break;
+            default: s_Result = TickSimpleStep(s_Step, s_State, p_NowMs); break;
+        }
+
+        if (s_Result.m_Failed) {
+            FailJob(g_Job, p_NowMs, s_Result.m_Error);
+            return;
+        }
+        if (s_Result.m_Done) {
+            FinishStep(g_Job, p_NowMs, s_Result.m_Result);
+        }
+    }
+
+    void Shutdown() {
+        if (g_Job.m_State == "running") {
+            g_Job.m_State = "cancelled";
+            g_Job.m_Error = "The mod is shutting down.";
+            g_Job.m_FinishedAt = GetTickCount64();
+        }
+        InputTools::ReleaseAll();
+    }
+
+    bool TryCall(const std::string& p_Name, const nlohmann::json& p_Arguments, McpToolResult& p_Result) {
+        const uint64_t s_Now = GetTickCount64();
+        if (p_Name == "walk_to") {
+            std::vector<Step> s_Steps;
+            s_Steps.push_back(ParseStep(p_Arguments, "walk_to"));
+            StartJob("walk_to", std::move(s_Steps), s_Now);
+            p_Result = McpToolResult{ false, JobStatusJson() };
+            return true;
+        }
+        if (p_Name == "walk_to_xyz" || p_Name == "walk_xyz" || p_Name == "walk_to_pathfind") {
+            std::vector<Step> s_Steps;
+            s_Steps.push_back(ParseStep(p_Arguments, "walk_xyz"));
+            StartJob("walk_xyz", std::move(s_Steps), s_Now);
+            p_Result = McpToolResult{ false, JobStatusJson() };
+            return true;
+        }
+        if (p_Name == "plan_path") {
+            ZSpatialEntity* s_Spatial = nullptr;
+            SVector3 s_From{};
+            if (!GetPlayerSpatial(s_Spatial, s_From)) {
+                p_Result = McpToolResult{ false, { { "ok", false }, { "error", "No local player is available right now." } } };
+                return true;
+            }
+            const SVector3 s_To(
+                static_cast<float>(ToolArgs::Number(p_Arguments, "x", true)),
+                static_cast<float>(ToolArgs::Number(p_Arguments, "y", true)),
+                static_cast<float>(ToolArgs::Number(p_Arguments, "z", true))
+            );
+            std::vector<SVector3> s_Points;
+            std::string s_Error;
+            const uint64_t s_T0 = GetTickCount64();
+            const bool s_Ok = Pathfinding::FindPath(s_From, s_To, s_Points, &s_Error);
+            nlohmann::json s_Out = {
+                { "ok", s_Ok },
+                { "from", VecJson(s_From) },
+                { "to", VecJson(s_To) },
+                { "plan_ms", GetTickCount64() - s_T0 }
+            };
+            if (!s_Ok) {
+                s_Out["error"] = s_Error;
+            }
+            else {
+                nlohmann::json s_Waypoints = nlohmann::json::array();
+                double s_Length = 0.0;
+                SVector3 s_Prev = s_From;
+                for (const auto& s_Point : s_Points) {
+                    s_Length += std::sqrt(
+                        (s_Point.x - s_Prev.x) * (s_Point.x - s_Prev.x) +
+                        (s_Point.y - s_Prev.y) * (s_Point.y - s_Prev.y) +
+                        (s_Point.z - s_Prev.z) * (s_Point.z - s_Prev.z)
+                    );
+                    s_Prev = s_Point;
+                    s_Waypoints.push_back(VecJson(s_Point));
+                }
+                const SVector3& s_Last = s_Points.back();
+                const float s_ToLast = std::hypot(s_Last.x - s_To.x, s_Last.y - s_To.y);
+                s_Out["waypoint_count"] = static_cast<int>(s_Points.size());
+                s_Out["path_length_m"] = s_Length;
+                s_Out["ends_at_requested_xy"] = s_ToLast <= 0.25f;
+                s_Out["last_point_distance_to_target_xy"] = s_ToLast;
+                s_Out["waypoints"] = std::move(s_Waypoints);
+            }
+            p_Result = McpToolResult{ false, std::move(s_Out) };
+            return true;
+        }
+        if (p_Name == "nav_grid_info" || p_Name == "get_nav_grid") {
+            p_Result = McpToolResult{ false, Pathfinding::GridSummary() };
+            return true;
+        }
+        if (p_Name == "aim_at") {
+            std::vector<Step> s_Steps;
+            s_Steps.push_back(ParseStep(p_Arguments, "aim_at"));
+            StartJob("aim_at", std::move(s_Steps), s_Now);
+            p_Result = McpToolResult{ false, JobStatusJson() };
+            return true;
+        }
+        if (p_Name == "shoot") {
+            std::vector<Step> s_Steps;
+            s_Steps.push_back(ParseStep(p_Arguments, "shoot"));
+            StartJob("shoot", std::move(s_Steps), s_Now);
+            p_Result = McpToolResult{ false, JobStatusJson() };
+            return true;
+        }
+        if (p_Name == "walk_path") {
+            if (!p_Arguments.is_object() || !p_Arguments.contains("waypoints") || !p_Arguments["waypoints"].is_array()) {
+                throw ToolArgs::Error("walk_path requires a 'waypoints' array of {x, y, z?} objects.");
+            }
+            const auto& s_Waypoints = p_Arguments["waypoints"];
+            if (s_Waypoints.empty()) {
+                throw ToolArgs::Error("'waypoints' must not be empty.");
+            }
+            std::vector<Step> s_Steps;
+            s_Steps.reserve(s_Waypoints.size());
+            for (const auto& s_Waypoint : s_Waypoints) {
+                if (!s_Waypoint.is_object() || !ToolArgs::Has(s_Waypoint, "x") || !ToolArgs::Has(s_Waypoint, "y")) {
+                    throw ToolArgs::Error("Each waypoint must be an object with 'x' and 'y' (and optional 'z').");
+                }
+                nlohmann::json s_StepJson = s_Waypoint;
+                s_StepJson["type"] = "walk_to";
+                for (const char* s_Key : { "run", "tolerance", "timeout_ms", "teleport_if_stuck" }) {
+                    if (!s_StepJson.contains(s_Key) && p_Arguments.contains(s_Key)) {
+                        s_StepJson[s_Key] = p_Arguments[s_Key];
+                    }
+                }
+                s_Steps.push_back(ParseStep(s_StepJson, "walk_to"));
+            }
+            StartJob("walk_path", std::move(s_Steps), s_Now);
+            p_Result = McpToolResult{ false, JobStatusJson() };
+            return true;
+        }
+        if (p_Name == "run_sequence") {
+            if (!p_Arguments.is_object() || !p_Arguments.contains("steps") || !p_Arguments["steps"].is_array()) {
+                throw ToolArgs::Error("run_sequence requires a 'steps' array.");
+            }
+            std::vector<Step> s_Steps;
+            for (const auto& s_StepJson : p_Arguments["steps"]) {
+                s_Steps.push_back(ParseStep(s_StepJson));
+            }
+            StartJob("run_sequence", std::move(s_Steps), s_Now);
+            p_Result = McpToolResult{ false, JobStatusJson() };
+            return true;
+        }
+        if (p_Name == "get_action_status" || p_Name == "get_action") {
+            p_Result = McpToolResult{ false, JobStatusJson() };
+            return true;
+        }
+        if (p_Name == "cancel_action" || p_Name == "stop_action" || p_Name == "stop_moving") {
+            nlohmann::json s_Previous = JobStatusJson();
+            if (g_Job.m_State == "running") {
+                g_Job.m_State = "cancelled";
+                g_Job.m_Error = "Cancelled by tool call.";
+                g_Job.m_Message = "Cancelled by user/agent.";
+                g_Job.m_FinishedAt = s_Now;
+            }
+            InputTools::ReleaseAll();
+            p_Result = McpToolResult{ false, {
+                { "ok", true },
+                { "cancelled_job_id", g_Job.m_State == "cancelled" ? g_Job.m_Id : 0 },
+                { "state", g_Job.m_State },
+                { "previous", s_Previous }
+            } };
+            return true;
+        }
+        return false;
+    }
+
+    nlohmann::json ListTools() {
+        return nlohmann::json::parse(R"JSON([
+            {
+                "name": "walk_to",
+                "description": "Start an automated STRAIGHT-LINE walking/running task that steers the camera with injected mouse movement and holds W (plus Shift when run=true) until the player reaches the X/Y target (no obstacle avoidance). For anything beyond a short clear hop use walk_to_xyz instead, which pathfinds over the game's nav grid around obstacles and stairs. Runs asynchronously on the game thread; returns a task status immediately. Poll get_action_status until state is done, failed, or cancelled. Uses closed-loop feedback from live player/camera state and adaptive mouse sensitivity. If Z is supplied, X/Y arrival with a very different Z is reported as failure (wrong floor). Requires gameplay to be unpaused and the game window to be foreground-capable.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "x": { "type": "number", "description": "Target world X (meters)." },
+                        "y": { "type": "number", "description": "Target world Y (meters)." },
+                        "z": { "type": "number", "description": "Optional target world Z (meters) for floor validation." },
+                        "tolerance": { "type": "number", "minimum": 0.05, "maximum": 50, "description": "Stop within this horizontal distance (meters). Default 0.6." },
+                        "run": { "type": "boolean", "description": "Hold Shift to run. Default false." },
+                        "timeout_ms": { "type": "integer", "minimum": 100, "maximum": 600000, "description": "Maximum real time for this walk step. Default 30000." },
+                        "teleport_if_stuck": { "type": "boolean", "description": "If blocked by geometry after retries, teleport to the target instead of failing. Default false." }
+                    },
+                    "required": [ "x", "y" ],
+                    "additionalProperties": false
+                }
+            },
+            {
+                "name": "walk_to_xyz",
+                "description": "PREFERRED walking tool. Starts an asynchronous pathfinding walk to an exact 3D coordinate (x, y, z) WITHOUT teleporting: it runs A* over the game's own reasoning-grid waypoint graph (the nav graph HITMAN AI uses), choosing start/target nodes on the matching floor (z selects the floor), so it routes around walls, cars, barriers and across stairs/floors automatically. The player follows the returned grid path leg by leg, steering smoothly with injected W/Shift and mouse movement, with stuck detection. Returns a task status immediately; poll get_action_status until done/failed. If the target spot is not walkable the path ends at the nearest reachable grid node (see snapped_to_node / distance_to_requested_xy in the result). Use plan_path first to preview the route, and walk_to (straight line) only for short unobstructed hops.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "x": { "type": "number", "description": "Target world X (meters)." },
+                        "y": { "type": "number", "description": "Target world Y (meters)." },
+                        "z": { "type": "number", "description": "Target world Z (meters) - selects the floor to path to (required)." },
+                        "tolerance": { "type": "number", "minimum": 0.05, "maximum": 50, "description": "Stop within this horizontal distance of the final point (meters). Default 0.55." },
+                        "run": { "type": "boolean", "description": "Hold Shift to run along the path. Default false." },
+                        "timeout_ms": { "type": "integer", "minimum": 100, "maximum": 600000, "description": "Maximum real time for the whole walk. Default 60000." }
+                    },
+                    "required": [ "x", "y", "z" ],
+                    "additionalProperties": false
+                }
+            },
+            {
+                "name": "plan_path",
+                "description": "Synchronously compute (but do not walk) a reasoning-grid pathfinding route from the player's current position to (x, y, z). Returns waypoint_count, path_length_m, plan time, and the waypoint list (world coordinates). Use it to preview/validate a route or to log waypoints; then call walk_to_xyz to actually walk it.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "x": { "type": "number" },
+                        "y": { "type": "number" },
+                        "z": { "type": "number", "description": "Z selects the destination floor." }
+                    },
+                    "required": [ "x", "y", "z" ],
+                    "additionalProperties": false
+                }
+            },
+            {
+                "name": "nav_grid_info",
+                "description": "Report statistics about the active scene's reasoning grid (AI nav waypoint graph): node count, valid nodes, edge count, spacing, bounds and layer indices. available=false means the grid is not loaded in the current scene.",
+                "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
+            },
+            {
+                "name": "walk_path",
+                "description": "Start an automated task that walks through a list of waypoints in order using the straight-line walk_to controller. Useful for manual fine waypoints; for obstacle/floor routing prefer walk_to_xyz (automatic A* pathfinding). Same async/polling model as walk_to.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "waypoints": {
+                            "type": "array",
+                            "minItems": 1,
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "x": { "type": "number" }, "y": { "type": "number" }, "z": { "type": "number" },
+                                    "tolerance": { "type": "number" }
+                                },
+                                "required": [ "x", "y" ]
+                            }
+                        },
+                        "run": { "type": "boolean", "description": "Default Shift-run setting for waypoints that do not specify it." },
+                        "tolerance": { "type": "number", "description": "Default waypoint tolerance." },
+                        "timeout_ms": { "type": "integer", "description": "Default per-waypoint timeout." },
+                        "teleport_if_stuck": { "type": "boolean", "description": "Default stuck fallback for waypoints." }
+                    },
+                    "required": [ "waypoints" ],
+                    "additionalProperties": false
+                }
+            },
+            {
+                "name": "aim_at",
+                "description": "Start an automated camera-aim task using injected relative mouse movement (closed-loop on the live camera). Target can be a fixed world point (x,y,z) or an actor via actor_id / actor_name, with optional 'part' (head, torso, center, feet). Aligns the crosshair with the target from the active camera position. Returns a task id; poll get_action_status until done/failed.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "x": { "type": "number" }, "y": { "type": "number" }, "z": { "type": "number" },
+                        "actor_id": { "type": [ "integer", "string" ], "description": "Target actor runtime entity id (from get_actors)." },
+                        "actor_name": { "type": "string", "description": "Target actor name or unique substring." },
+                        "part": { "type": "string", "enum": [ "head", "torso", "center", "feet" ], "description": "Actor body part to aim at. Default head." },
+                        "tolerance_deg": { "type": "number", "minimum": 0.05, "maximum": 15, "description": "Angular tolerance. Default 0.7 degrees." },
+                        "timeout_ms": { "type": "integer", "minimum": 100, "maximum": 120000, "description": "Default 5000." }
+                    },
+                    "additionalProperties": false
+                }
+            },
+            {
+                "name": "shoot",
+                "description": "Start an automated shooting task using injected mouse input. Optionally aims at a target first (x/y/z, actor_id, or actor_name), holds right mouse to aim (use_aim=true), settles, then clicks the left mouse button for the requested number of rounds. Without a target it fires at the current crosshair. Make sure the weapon is drawn (aiming usually draws it). Returns a task id; poll get_action_status.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "x": { "type": "number" }, "y": { "type": "number" }, "z": { "type": "number" },
+                        "actor_id": { "type": [ "integer", "string" ], "description": "Target actor runtime entity id." },
+                        "actor_name": { "type": "string", "description": "Target actor name or unique substring." },
+                        "part": { "type": "string", "enum": [ "head", "torso", "center", "feet" ], "description": "Actor body part to aim at. Default head." },
+                        "use_aim": { "type": "boolean", "description": "Hold right mouse to aim before firing. Default true." },
+                        "rounds": { "type": "integer", "minimum": 1, "maximum": 100, "description": "Number of trigger pulls. Default 1." },
+                        "hold_ms": { "type": "integer", "minimum": 10, "maximum": 5000, "description": "How long to hold the trigger per round. Default 70." },
+                        "gap_ms": { "type": "integer", "minimum": 0, "maximum": 5000, "description": "Delay between shots. Default 160." },
+                        "aim_ms": { "type": "integer", "minimum": 0, "maximum": 5000, "description": "Settle time after right mouse down. Default 250." },
+                        "tolerance_deg": { "type": "number", "minimum": 0.05, "maximum": 15, "description": "Aim tolerance. Default 0.8 degrees." },
+                        "timeout_ms": { "type": "integer", "minimum": 100, "maximum": 600000, "description": "Optional overall task timeout." }
+                    },
+                    "additionalProperties": false
+                }
+            },
+            {
+                "name": "run_sequence",
+                "description": "Start an asynchronous sequence of input/automation steps executed in order on the game thread. Step types: key {key, action?=press|down|up, hold_ms?}, mousemove {dx,dy} or {x,y absolute client}, mousebutton {button?, action?=click|down|up, hold_ms?, x?,y?}, mousewheel {delta}, wait {ms}, walk_xyz {x,y,z,tolerance?,run?,timeout_ms?} (reasoning-grid pathfinding, preferred), walk_to {x,y,z?,tolerance?,run?,timeout_ms?,teleport_if_stuck?} (straight line), aim_at {target...,tolerance_deg?,timeout_ms?}, shoot {target?,use_aim?,rounds?,hold_ms?,gap_ms?,aim_ms?,timeout_ms?}. This is the best way to combine movement, interaction keys, disguise, subdue and shooting into one macro. Poll get_action_status for progress/results.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "steps": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": 128,
+                            "items": { "type": "object", "properties": { "type": { "type": "string" } }, "required": [ "type" ] }
+                        }
+                    },
+                    "required": [ "steps" ],
+                    "additionalProperties": false
+                }
+            },
+            {
+                "name": "get_action_status",
+                "description": "Get the status of the current/last automated action: id, state (idle, running, done, failed, cancelled), current step, message, elapsed time, per-step results and error if failed. Poll this after walk_to/walk_path/aim_at/shoot/run_sequence.",
+                "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
+            },
+            {
+                "name": "cancel_action",
+                "description": "Cancel the active automated action (also aliases stop_action / stop_moving) and release all held input, stopping movement or shooting immediately.",
+                "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
+            }
+        ])JSON");
+    }
+}
