@@ -72,21 +72,7 @@ The settings are read when the mod loads. Change them only if port `8765` confli
    http://127.0.0.1:8765/mcp
    ```
 
-   Generic remote-MCP configuration (field names depend on your client, e.g. OpenCode):
-
-   ```json
-   {
-     "mcp": {
-       "hitman": {
-         "type": "remote",
-         "url": "http://127.0.0.1:8765/mcp",
-         "enabled": true
-       }
-     }
-   }
-   ```
-
-   The server is stateless and returns `application/json` responses (no SSE stream). It does **not** send an `Mcp-Session-Id`; clients that require a session header will not work with this implementation. `initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call` are supported.
+   It is a plain **Streamable HTTP** MCP server (stateless, `application/json` responses, no SSE stream, no auth, no `Mcp-Session-Id`). See [MCP setup guide](#mcp-setup-guide-connect-your-ai-client) below for copy-paste configs for Claude Code, Codex, OpenCode, Claude Desktop, Cursor, VS Code, Windsurf, Gemini CLI, Cline, Roo, Kilo, Continue and generic JSON clients. `initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call` are supported.
 
 4. Try it from the bundled CLI client (Node.js 18+):
 
@@ -124,6 +110,367 @@ The menu can be driven with the input tools (`mouse_button` with absolute client
 3. Click the **GUIDED TRAINING** tile near `(1900, 480)`; wait ~2 s; `press_key enter` to open its detail page.
 4. Click the **PLAY** tile near `(340, 820)`; wait ~1.5 s; `press_key enter`. If the scene did not change within ~4 s, repeat the click + Enter (the first Enter can be swallowed while the page animates).
 5. Poll `get_state` until `player_present=true` **and** the briefing/loading video has ended (the scene reports `playing` slightly before the video overlay disappears). Tutorial videos and help popups can swallow injected input — press `enter` to dismiss them.
+
+---
+
+## MCP setup guide (connect your AI client)
+
+**Endpoint for every client:** `http://127.0.0.1:8765/mcp` — Streamable HTTP, JSON responses only, stateless, no authentication, no headers needed. Start HITMAN 3 with the mod loaded first and confirm `http://127.0.0.1:8765/health` answers `"status":"ok"` before connecting a client.
+
+> **Note:** the game must be running for the MCP server to exist (it lives inside `HITMAN3.exe`). Clients will show the server as offline/unreachable when the game is closed; that is expected.
+
+### Quick reference
+
+| Client | Where the config lives | Remote entry |
+| --- | --- | --- |
+| Claude Code | `claude mcp add` or project `.mcp.json` | `"type": "http"`, `"url"` |
+| Codex CLI | `~/.codex/config.toml` or `.codex/config.toml` | `[mcp_servers.hitman]` + `url` |
+| OpenCode 2.x | `opencode.json` (`mcp.servers`) or `opencode mcp add` | `"type": "remote"`, `"url"` |
+| OpenCode 1.x | `opencode.json` (`mcp`) | `"type": "remote"`, `"url"`, `"enabled": true` |
+| Claude Desktop | `claude_desktop_config.json` via `mcp-remote` bridge | `command` + `args` |
+| Cursor / Grok Build | `~/.cursor/mcp.json` or `.cursor/mcp.json` | `"url"` (no type needed) |
+| VS Code / Copilot | `~/.copilot/mcp-config.json` or workspace `.mcp.json` | `"type": "http"`, `"url"` |
+| VS Code (legacy `.vscode/mcp.json`) | `.vscode/mcp.json` | `servers` + `"type": "http"`, `"url"` |
+| Windsurf / Devin Desktop | `mcp_config.json` | `"url"` (or `"serverUrl"`) |
+| Gemini CLI | `~/.gemini/settings.json` | `"url"` + `"type": "http"` (or `"httpUrl"`) |
+| Cline | `cline_mcp_settings.json` | `"type": "streamableHttp"`, `"url"` |
+| Roo Code | `mcp_settings.json` or `.roo/mcp.json` | `"type": "streamable-http"`, `"url"` |
+| Kilo Code | `mcp_settings.json` or `kilo.json` | `"type": "streamable-http"` or `"type": "remote"` |
+| Continue | `~/.continue/config.yaml` | `type: streamable-http`, `url` |
+| Other clients / stdio-only | see [Generic JSON](#generic-json-for-other-clients) | `npx -y mcp-remote http://127.0.0.1:8765/mcp` |
+
+### Claude Code
+
+CLI (recommended):
+
+```bash
+claude mcp add --transport http hitman http://127.0.0.1:8765/mcp
+# to make it available in every project instead of only this one:
+claude mcp add --transport http --scope user hitman http://127.0.0.1:8765/mcp
+claude mcp list
+```
+
+Or project-scoped `.mcp.json` in the repository root (shared with the team when committed):
+
+```json
+{
+  "mcpServers": {
+    "hitman": {
+      "type": "http",
+      "url": "http://127.0.0.1:8765/mcp"
+    }
+  }
+}
+```
+
+`"type": "http"` is **required** for URL entries in Claude Code (`"streamable-http"` is accepted as an alias). Inside a session, `/mcp` shows the connection and the 52 tools.
+
+### Codex CLI (OpenAI)
+
+```bash
+codex mcp add hitman --url http://127.0.0.1:8765/mcp
+codex mcp list
+```
+
+This writes a table to `~/.codex/config.toml` (`%USERPROFILE%\.codex\config.toml` on Windows). Manual equivalent:
+
+```toml
+[mcp_servers.hitman]
+url = "http://127.0.0.1:8765/mcp"
+```
+
+For one repository only, put the same table in `.codex/config.toml` (loaded for trusted projects). Codex selects Streamable HTTP because `url` is set instead of `command`. No bearer token / OAuth fields are needed.
+
+### OpenCode
+
+OpenCode 2.x (current line, installs as `opencode` / `@opencode/cli`):
+
+```bash
+opencode mcp add hitman --url http://127.0.0.1:8765/mcp          # project config
+opencode mcp add hitman --global --url http://127.0.0.1:8765/mcp # every project
+opencode mcp list
+```
+
+Manual `opencode.json` (project root or `~/.config/opencode/opencode.json`), OpenCode 2.x — servers go under `mcp.servers`:
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "servers": {
+      "hitman": {
+        "type": "remote",
+        "url": "http://127.0.0.1:8765/mcp",
+        "oauth": false
+      }
+    }
+  }
+}
+```
+
+OpenCode 1.x — servers go directly under `mcp`:
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "hitman": {
+      "type": "remote",
+      "url": "http://127.0.0.1:8765/mcp",
+      "oauth": false,
+      "enabled": true
+    }
+  }
+}
+```
+
+`"oauth": false` skips the OAuth discovery step (HitmanMCP needs no authentication). Check with `opencode mcp list` or `/mcps` inside OpenCode.
+
+### Claude Desktop (local server via `mcp-remote`)
+
+Claude Desktop's cloud "custom connectors" cannot reach `127.0.0.1` (connections come from Anthropic's servers), and `claude_desktop_config.json` only accepts local stdio servers. Bridge to the local HTTP endpoint with `mcp-remote` (requires Node.js 18+):
+
+```json
+{
+  "mcpServers": {
+    "hitman": {
+      "command": "npx",
+      "args": ["-y", "mcp-remote", "http://127.0.0.1:8765/mcp"]
+    }
+  }
+}
+```
+
+Config file locations:
+
+- Windows: `%APPDATA%\Claude\claude_desktop_config.json`
+- macOS: `~/Library/Application Support/Claude/claude_desktop_config.json`
+- Linux: `~/.config/Claude/claude_desktop_config.json`
+
+Fully quit and restart Claude Desktop after editing (the same `mcp-remote` bridge works for any other stdio-only client, including Zed).
+
+### Cursor / Grok Build
+
+Global `~/.cursor/mcp.json` or project `.cursor/mcp.json`:
+
+```json
+{
+  "mcpServers": {
+    "hitman": {
+      "url": "http://127.0.0.1:8765/mcp"
+    }
+  }
+}
+```
+
+Cursor infers Streamable HTTP from `url`; no `type` field is needed (the `.cursor` folder name is kept even in the renamed Grok Build desktop app).
+
+### VS Code / GitHub Copilot
+
+New portable Copilot format (`~/.copilot/mcp-config.json`, or `$COPILOT_HOME/mcp-config.json`, or workspace-root `.mcp.json` shared with the team):
+
+```json
+{
+  "mcpServers": {
+    "hitman": {
+      "type": "http",
+      "url": "http://127.0.0.1:8765/mcp",
+      "tools": ["*"]
+    }
+  }
+}
+```
+
+Legacy editor-managed `.vscode/mcp.json` (old Local harness, deprecated and being removed — uses the `servers` root key):
+
+```json
+{
+  "servers": {
+    "hitman": {
+      "type": "http",
+      "url": "http://127.0.0.1:8765/mcp"
+    }
+  }
+}
+```
+
+Do not mix them up: `.vscode/mcp.json` with `mcpServers` (or the new files with `servers`) is silently ignored.
+
+### Windsurf / Devin Desktop
+
+Edit the file from **Cascade → MCP → Open MCP config file**, or `~/.codeium/windsurf/mcp_config.json` (Windsurf), `%AppData%\devin\mcp_config.json` / `~/.config/devin/mcp_config.json` (Devin Desktop) or project `.devin/mcp_config.json`:
+
+```json
+{
+  "mcpServers": {
+    "hitman": {
+      "url": "http://127.0.0.1:8765/mcp"
+    }
+  }
+}
+```
+
+Older Cascade builds document `"serverUrl"` instead of `"url"` — both are accepted by current Cascade, and `"url"` works in both Cascade and Devin Local.
+
+### Gemini CLI
+
+```bash
+gemini mcp add --transport http hitman http://127.0.0.1:8765/mcp -s user
+```
+
+Or `~/.gemini/settings.json` (user) / `.gemini/settings.json` (project):
+
+```json
+{
+  "mcpServers": {
+    "hitman": {
+      "url": "http://127.0.0.1:8765/mcp",
+      "type": "http"
+    }
+  }
+}
+```
+
+Current Gemini CLI uses `"url"` + `"type": "http"`; older builds use `"httpUrl": "http://127.0.0.1:8765/mcp"` (still accepted). Avoid plain `"url"` without `type` on old builds — there `url` alone means SSE.
+
+### Cline
+
+MCP Servers → **Configure MCP Servers** (`cline_mcp_settings.json`; CLI: `~/.cline/data/settings/cline_mcp_settings.json`):
+
+```json
+{
+  "mcpServers": {
+    "hitman": {
+      "type": "streamableHttp",
+      "url": "http://127.0.0.1:8765/mcp",
+      "disabled": false,
+      "autoApprove": []
+    }
+  }
+}
+```
+
+`type` is `"streamableHttp"` (camelCase); omitting it falls back to legacy SSE.
+
+### Roo Code
+
+`mcp_settings.json` (global) or `.roo/mcp.json` (project):
+
+```json
+{
+  "mcpServers": {
+    "hitman": {
+      "type": "streamable-http",
+      "url": "http://127.0.0.1:8765/mcp"
+    }
+  }
+}
+```
+
+`type` must be `"streamable-http"` (hyphenated).
+
+### Kilo Code
+
+Extension / CLI `mcp_settings.json` (`~/.kilocode/cli/global/settings/mcp_settings.json`):
+
+```json
+{
+  "mcpServers": {
+    "hitman": {
+      "type": "streamable-http",
+      "url": "http://127.0.0.1:8765/mcp"
+    }
+  }
+}
+```
+
+CLI `kilo.json` / `kilo.jsonc` uses the `mcp` object with `"type": "remote"`:
+
+```json
+{
+  "mcp": {
+    "hitman": {
+      "type": "remote",
+      "url": "http://127.0.0.1:8765/mcp"
+    }
+  }
+}
+```
+
+### Continue
+
+`~/.continue/config.yaml` (or a block in `.continue/mcpServers/`):
+
+```yaml
+mcpServers:
+  - name: hitman
+    type: streamable-http
+    url: http://127.0.0.1:8765/mcp
+```
+
+### Generic JSON for other clients
+
+If your client speaks Streamable HTTP and isn't listed above, this is the most common shape (Claude Code, Copilot, Cursor-like `mcpServers` clients):
+
+```json
+{
+  "mcpServers": {
+    "hitman": {
+      "type": "http",
+      "url": "http://127.0.0.1:8765/mcp"
+    }
+  }
+}
+```
+
+Dialect tweaks if the client ignores the entry:
+
+| Client quirk | What to write instead |
+| --- | --- |
+| Client validates `type` strictly | `"http"` (Claude Code, VS Code, Copilot, Gemini CLI), `"streamable-http"` (Roo, Kilo, Continue), `"streamableHttp"` (Cline), `"remote"` (OpenCode, Kilo CLI) |
+| Client infers transport from the URL | drop `type`, keep `"url"` (Cursor, Windsurf/Devin, some LM Studio/Warp setups) |
+| Client uses a different URL key | `"serverUrl"` (old Windsurf), `"httpUrl"` (old Gemini CLI) |
+| Client uses a different root key | `"servers"` (legacy `.vscode/mcp.json`), `"mcp"` (OpenCode, Kilo CLI), `"mcp"` → `"servers"` (OpenCode 2.x) |
+| Client is stdio-only (Claude Desktop, Zed, older tools) | `"command": "npx", "args": ["-y", "mcp-remote", "http://127.0.0.1:8765/mcp"]` |
+
+**Pure JSON manifest** (for custom clients, gateways, or your own integration) — one stateless Streamable HTTP endpoint, no auth:
+
+```json
+{
+  "name": "hitman",
+  "transport": "streamable-http",
+  "url": "http://127.0.0.1:8765/mcp",
+  "health": "http://127.0.0.1:8765/health",
+  "stateless": true,
+  "authentication": "none"
+}
+```
+
+The wire protocol is plain JSON-RPC 2.0 over `POST /mcp` (see [HTTP details](#http-details)): send `initialize` → `tools/list` → `tools/call` with `{"name": "<tool>", "arguments": {...}}`; responses are `application/json` (tool results arrive as `result.content[0].text`, plus an `image` block for `screenshot`).
+
+### Agent prompt to get started
+
+Once connected, give the model a system/agent prompt like:
+
+```text
+You are playing HITMAN 3 through the `hitman` MCP server (offline, single-player only).
+Always start with get_state. If player_present is false, wait or ask the user — do not assume a mission is loaded.
+Use get_player/get_camera/get_actors/screenshot to understand the situation, list_items/list_actions/list_outfits/get_contract_info for mission context.
+Prefer walk_to_xyz (pathfinding, no teleporting) over teleport_player; it returns immediately — poll get_action_status until state is done/failed.
+aim_at / shoot / run_sequence work the same way (start, then poll get_action_status).
+Be careful with actions that can ruin a clean run: check get_area_intel (trespassing/outfits) and find_subdue_targets / subdue_actor dry_run (witnesses) before acting.
+The MCP Requests window in-game shows every call you make live.
+```
+
+### Troubleshooting
+
+- **Client says server unreachable / failed to connect** — make sure HITMAN 3 is running with `[hitmanmcp]` enabled in `Retail\mods.ini` and `http://127.0.0.1:8765/health` responds in a browser/PowerShell. Check `Retail\mods\HitmanMCP.log` for startup errors or a port conflict (`port` in `hitmanmcp.ini`).
+- **"The game thread did not execute the tool call within 10 seconds"** — the game is loading a scene or stalled; wait for the mission to finish loading and retry `get_state`. Long actions (`walk_to_xyz`, `aim_at`, `shoot`, `run_sequence`) never block: they return a job id and are polled with `get_action_status` (a job can run for up to `timeout_ms`, default 30–60 s).
+- **Client asks to sign in / OAuth** — HitmanMCP has no auth. Disable OAuth for this entry (OpenCode: `"oauth": false`); do not add headers or tokens.
+- **Tool list is empty** — the server answered `tools/list` with 52 tools; if the client shows 0, its `type`/URL field probably doesn't match its dialect (see the table above). Run `node Tools/mcp_client.mjs list` to verify the server itself returns tools.
+- **Client requires an `Mcp-Session-Id` or SSE stream** — not offered (stateless, JSON only, `GET /mcp` returns 405). Use a client that supports plain Streamable HTTP JSON responses, or put `mcp-remote` in front of it.
+- **`screenshot` shows no image** — the tool returns the image as an inline MCP image content block plus a text metadata block and saves a file under `Retail\mods\screenshots\`; clients that only render text will still show the metadata and saved path.
+- **First tool call after launching the game is slow/times out** — mods load while the game boots; wait for the title screen, then retry.
 
 ---
 
