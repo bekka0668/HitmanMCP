@@ -134,7 +134,7 @@ OpenCode 1.x: put `"hitman": { "type": "remote", "url": "...", "oauth": false, "
 agy mcp add hitman http://127.0.0.1:8765/mcp
 ```
 
-Or edit `~/.gemini/config/mcp_config.json` (global) / `.agents/mcp_config.json` (workspace):
+Or edit `~/.gemini/config/mcp_config.json` (global; `%USERPROFILE%\.gemini\config\mcp_config.json` on Windows) / `.agents/mcp_config.json` (workspace) — Antigravity stores MCP configs under `.gemini`, not an `.agy` folder (`.agy` does not exist):
 
 ```json
 {
