@@ -8,7 +8,8 @@ It lets an AI agent observe and play the local single-player game: input injecti
 
 ---
 [showcase footage](https://www.youtube.com/watch?v=JcLBjqyvldw)
-also on [nexus mods](https://www.nexusmods.com/hitman3/mods/1768)
+
+also avaible on [nexus mods](https://www.nexusmods.com/hitman3/mods/1768)
 
 ## Download & install
 
