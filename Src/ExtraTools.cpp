@@ -1,5 +1,6 @@
 #include "ExtraTools.h"
 
+#include "AgentGuide.h"
 #include "Automation.h"
 #include "GameplayTools.h"
 #include "InputTools.h"
@@ -13,7 +14,7 @@
 namespace ExtraTools {
     nlohmann::json ListTools() {
         nlohmann::json s_Tools = nlohmann::json::array();
-        for (const auto& s_List : { InputTools::ListTools(), ScreenTools::ListTools(), Automation::ListTools(), ReflectionTools::ListTools(), GameplayTools::ListTools(), MissionTools::ListTools() }) {
+        for (const auto& s_List : { AgentGuide::ListTools(), InputTools::ListTools(), ScreenTools::ListTools(), Automation::ListTools(), ReflectionTools::ListTools(), GameplayTools::ListTools(), MissionTools::ListTools() }) {
             if (s_List.is_array()) {
                 for (const auto& s_Tool : s_List) {
                     s_Tools.push_back(s_Tool);
@@ -40,6 +41,10 @@ namespace ExtraTools {
                 return true;
             }
             if (GameplayTools::TryCall(p_Name, p_Arguments, p_Result.Payload)) {
+                p_Result.IsError = false;
+                return true;
+            }
+            if (AgentGuide::TryCall(p_Name, p_Arguments, p_Result.Payload)) {
                 p_Result.IsError = false;
                 return true;
             }

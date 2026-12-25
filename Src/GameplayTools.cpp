@@ -894,7 +894,7 @@ namespace {
             };
         }
         if (!InputTools::EnsureForeground(true)) {
-            throw ToolArgs::Error("The game window could not be brought to the foreground.");
+            throw ToolArgs::Error("The HITMAN window is not in the foreground, so the subdue input cannot be injected. Call focus_game to bring the game to the front (if that is okay for the user), focus the game window yourself, or set steal_focus = true in hitmanmcp.ini.");
         }
         const bool s_Teleport = ToolArgs::Bool(p_Args, "teleport", false, true);
         const double s_Distance = ToolArgs::Number(p_Args, "distance", false, 0.85);

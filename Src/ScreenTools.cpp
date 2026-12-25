@@ -236,14 +236,13 @@ namespace ScreenTools {
         const bool s_Inline = ToolArgs::Bool(p_Arguments, "inline", false, true);
         const bool s_Save = ToolArgs::Bool(p_Arguments, "save", false, true);
         const bool s_IncludeCursor = ToolArgs::Bool(p_Arguments, "cursor", false, false);
-        const bool s_Activate = ToolArgs::Bool(p_Arguments, "activate", false, true);
-
-        if (s_Activate && !InputTools::EnsureForeground(true)) {
-            throw ToolArgs::Error("The game window is not in the foreground; refusing to capture another window. Use focus_game or click the game window, then retry.");
+        // Focus stealing is opt-in: by default capture whatever is on screen in the game's
+        // client rectangle without changing focus. activate=true explicitly focuses the game first.
+        const bool s_Activate = ToolArgs::Bool(p_Arguments, "activate", false, false);
+        if (s_Activate && !InputTools::ForceForeground()) {
+            throw ToolArgs::Error("The game window could not be brought to the foreground for the capture. Click the game window once and retry.");
         }
-        if (!InputTools::EnsureForeground(false) && s_Activate) {
-            throw ToolArgs::Error("The game window is not in the foreground.");
-        }
+        const bool s_GameForeground = InputTools::IsGameForeground();
 
         int s_X = 0, s_Y = 0, s_Width = 0, s_Height = 0;
         if (!InputTools::GetClientRectPx(s_X, s_Y, s_Width, s_Height)) {
@@ -272,12 +271,30 @@ namespace ScreenTools {
         }
         s_Gdi.m_Old = SelectObject(s_Gdi.m_Dc, s_Gdi.m_Bitmap);
 
-        BOOL s_Copied = BitBlt(s_Gdi.m_Dc, 0, 0, s_Width, s_Height, s_Gdi.m_Screen, s_X, s_Y, SRCCOPY | CAPTUREBLT);
-        if (!s_Copied) {
-            s_Copied = BitBlt(s_Gdi.m_Dc, 0, 0, s_Width, s_Height, s_Gdi.m_Screen, s_X, s_Y, SRCCOPY);
+        std::string s_CaptureMode = "desktop (client area)";
+        BOOL s_Copied = FALSE;
+        if (s_GameForeground) {
+            s_Copied = BitBlt(s_Gdi.m_Dc, 0, 0, s_Width, s_Height, s_Gdi.m_Screen, s_X, s_Y, SRCCOPY | CAPTUREBLT);
+            if (!s_Copied) {
+                s_Copied = BitBlt(s_Gdi.m_Dc, 0, 0, s_Width, s_Height, s_Gdi.m_Screen, s_X, s_Y, SRCCOPY);
+            }
         }
         if (!s_Copied) {
-            throw ToolArgs::Error("BitBlt failed while capturing the game window.");
+            // Background capture: let DWM render the game window into our bitmap even while
+            // it is unfocused or covered by other windows.
+            HWND s_GameWindow = InputTools::GetGameWindow();
+            if (s_GameWindow != nullptr) {
+#ifndef PW_RENDERFULLCONTENT
+                constexpr UINT PW_RENDERFULLCONTENT = 0x00000002;
+#endif
+                s_Copied = PrintWindow(s_GameWindow, s_Gdi.m_Dc, PW_CLIENTONLY | PW_RENDERFULLCONTENT);
+                if (s_Copied) {
+                    s_CaptureMode = "background PrintWindow (client area)";
+                }
+            }
+        }
+        if (!s_Copied) {
+            throw ToolArgs::Error("Capture failed: the HITMAN window is not in the foreground and background capture (PrintWindow) did not work. Call focus_game or pass activate=true, then retry.");
         }
 
         if (s_IncludeCursor) {
@@ -358,9 +375,13 @@ namespace ScreenTools {
             { "inline", s_Inline },
             { "saved", !s_SavedPath.empty() },
             { "path", s_SavedPath },
-            { "capture", "desktop (client area)" },
+            { "capture", s_CaptureMode },
+            { "game_foreground", s_GameForeground },
             { "includes_cursor", s_IncludeCursor }
         };
+        if (!s_GameForeground) {
+            s_Payload["note"] = "HITMAN was not the foreground window; the image was captured in the background (PrintWindow). If it is black or stale, pass activate=true or call focus_game and retry.";
+        }
 
         McpToolResult s_Result;
         s_Result.IsError = false;
@@ -387,7 +408,7 @@ namespace ScreenTools {
         return nlohmann::json::parse(R"JSON([
             {
                 "name": "screenshot",
-                "description": "Capture the game's client area and return it as an inline image (MCP image content block, visible to vision-capable clients) plus a saved file. Use this to see menus, the HUD, surroundings, interaction prompts and whether input injection worked. By default saves PNG under Retail\\mods\\screenshots\\ and embeds the image. Relative 'path' values resolve against the HITMAN 3 folder. Captures the desktop client rectangle, so the game is brought to the foreground first.",
+                "description": "Capture the game's client area and return it as an inline image (MCP image content block, visible to vision-capable clients) plus a saved file. Use this to see menus, the HUD, surroundings, interaction prompts and whether input injection worked. By default saves PNG under Retail\\mods\\screenshots\\ and embeds the image. Relative 'path' values resolve against the HITMAN 3 folder. If HITMAN is not the foreground window it does not steal focus: it falls back to a background window capture (PrintWindow) of the game client area. If that image is black or stale, pass activate=true (or call focus_game) and retry. The result includes game_foreground and the capture mode so you can tell.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -397,7 +418,7 @@ namespace ScreenTools {
                         "save": { "type": "boolean", "description": "Save the image to disk. Default true." },
                         "path": { "type": "string", "description": "Optional output path (absolute, or relative to the HITMAN 3 folder). Extension is appended if missing." },
                         "cursor": { "type": "boolean", "description": "Draw the mouse cursor into the capture. Default false." },
-                        "activate": { "type": "boolean", "description": "Bring the game to the foreground before capturing. Default true." }
+                        "activate": { "type": "boolean", "description": "Bring the game to the foreground before capturing (switches focus to the game). Default false." }
                     },
                     "additionalProperties": false
                 }

@@ -57,6 +57,7 @@ private:
     std::string m_Host = "127.0.0.1";
     uint16_t m_Port = 8765;
     bool m_Enabled = true;
+    bool m_StealFocus = false; // ini [general] steal_focus: allow tools to focus the game automatically
 
     std::atomic<bool> m_ServerRunning{ false };
     std::atomic<bool> m_ServerFailed{ false };

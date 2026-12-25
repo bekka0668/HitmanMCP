@@ -781,8 +781,11 @@ namespace {
         }
 
         if (!InputTools::EnsureForeground(true)) {
+            if (!InputTools::StealFocusEnabled()) {
+                return Fail("The HITMAN window is not in the foreground, so movement input cannot be injected cleanly. Call focus_game to bring the game to the front (if that is okay for the user), focus the game window yourself, or set steal_focus = true in hitmanmcp.ini.");
+            }
             if (++p_State.m_ForegroundFails > 60) {
-                return Fail("The game window could not be brought to the foreground; cannot inject movement input.");
+                return Fail("The game window could not be brought to the foreground; cannot inject movement input. Click the game window once or call focus_game.");
             }
             return Running();
         }
@@ -901,8 +904,11 @@ namespace {
             return Fail("The game is paused; unpause it with set_paused(false) before aiming.");
         }
         if (!InputTools::EnsureForeground(true)) {
+            if (!InputTools::StealFocusEnabled()) {
+                return Fail("The HITMAN window is not in the foreground, so camera turning cannot be injected cleanly. Call focus_game to bring the game to the front (if that is okay for the user), focus the game window yourself, or set steal_focus = true in hitmanmcp.ini.");
+            }
             if (++p_State.m_ForegroundFails > 60) {
-                return Fail("The game window could not be brought to the foreground; cannot inject mouse look.");
+                return Fail("The game window could not be brought to the foreground; cannot inject mouse look. Click the game window once or call focus_game.");
             }
             return Running();
         }
@@ -943,8 +949,11 @@ namespace {
             return Fail("The game is paused; unpause it with set_paused(false) before shooting.");
         }
         if (!InputTools::EnsureForeground(true)) {
+            if (!InputTools::StealFocusEnabled()) {
+                return Fail("The HITMAN window is not in the foreground, so mouse input cannot be injected cleanly. Call focus_game to bring the game to the front (if that is okay for the user), focus the game window yourself, or set steal_focus = true in hitmanmcp.ini.");
+            }
             if (++p_State.m_ForegroundFails > 60) {
-                return Fail("The game window could not be brought to the foreground; cannot inject mouse input.");
+                return Fail("The game window could not be brought to the foreground; cannot inject mouse input. Click the game window once or call focus_game.");
             }
             return Running();
         }
@@ -1053,7 +1062,9 @@ namespace {
         switch (p_Step.m_Type) {
             case StepType::Key: {
                 if (p_State.m_Stage == 0) {
-                    InputTools::EnsureForeground(true);
+                    if (p_Step.m_Action != "up" && !InputTools::EnsureForeground(true)) {
+                        return Fail("The HITMAN window is not in the foreground, so key input cannot be injected. Call focus_game to bring the game to the front (if that is okay for the user), focus the game window yourself, or set steal_focus = true in hitmanmcp.ini.");
+                    }
                     if (p_Step.m_Action == "down") {
                         if (!InputTools::InjectKey(p_Step.m_Key, true)) return Fail("Unknown key name: '" + p_Step.m_Key + "'.");
                         return Done({ { "key", p_Step.m_Key }, { "action", "down" } });
@@ -1074,7 +1085,9 @@ namespace {
                 return Running();
             }
             case StepType::MouseMove: {
-                InputTools::EnsureForeground(true);
+                if (!InputTools::EnsureForeground(true)) {
+                    return Fail("The HITMAN window is not in the foreground, so mouse movement cannot be injected. Call focus_game to bring the game to the front (if that is okay for the user), focus the game window yourself, or set steal_focus = true in hitmanmcp.ini.");
+                }
                 if (p_Step.m_HasAbsolute) {
                     InputTools::InjectMouseAbsolute(static_cast<int>(std::lround(p_Step.m_X)), static_cast<int>(std::lround(p_Step.m_Y)));
                     return Done({ { "mode", "absolute_client" }, { "x", p_Step.m_X }, { "y", p_Step.m_Y } });
@@ -1084,7 +1097,9 @@ namespace {
             }
             case StepType::MouseButton: {
                 if (p_State.m_Stage == 0) {
-                    InputTools::EnsureForeground(true);
+                    if (p_Step.m_Action != "up" && !InputTools::EnsureForeground(true)) {
+                        return Fail("The HITMAN window is not in the foreground, so mouse input cannot be injected. Call focus_game to bring the game to the front (if that is okay for the user), focus the game window yourself, or set steal_focus = true in hitmanmcp.ini.");
+                    }
                     if (p_Step.m_HasAbsolute) {
                         InputTools::InjectMouseAbsolute(static_cast<int>(std::lround(p_Step.m_X)), static_cast<int>(std::lround(p_Step.m_Y)));
                     }
@@ -1107,7 +1122,9 @@ namespace {
                 return Running();
             }
             case StepType::MouseWheel: {
-                InputTools::EnsureForeground(true);
+                if (!InputTools::EnsureForeground(true)) {
+                    return Fail("The HITMAN window is not in the foreground, so mouse wheel input cannot be injected. Call focus_game to bring the game to the front (if that is okay for the user), focus the game window yourself, or set steal_focus = true in hitmanmcp.ini.");
+                }
                 InputTools::InjectMouseWheel(p_Step.m_WheelDelta);
                 return Done({ { "delta", p_Step.m_WheelDelta } });
             }

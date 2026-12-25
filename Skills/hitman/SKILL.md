@@ -1,0 +1,133 @@
+---
+name: hitman
+description: Play HITMAN 3 (offline single-player) through the HitmanMCP MCP server. Use when the user asks you to play, test, demo, or control HITMAN 3 with the hitman MCP tools - covers operating rules, movement/pathfinding, stuck recovery, disguises/trespassing/witnesses, Silent Assassin runs, focus handling and tool usage.
+---
+
+# HitmanMCP - Agent Playbook
+
+You are operating HITMAN 3 (offline / single-player only) through the HitmanMCP MCP server.
+Never use these tools on official online servers. The server also sends a short version of
+these rules in the MCP `initialize` instructions and exposes the full text via `get_agent_guide`.
+
+## Golden rules
+
+1. Call `get_state` first. Only act when `player_present` is true and gameplay is active
+   (`stage_name` = `playing`). If the player is missing, wait a few seconds and check again,
+   or ask the user - do not blindly press keys in menus or during loading.
+2. One async action at a time. `walk_to_xyz`, `walk_to`, `walk_path`, `aim_at`, `shoot`,
+   `run_sequence` return a job immediately; poll `get_action_status` until `state` is `done`,
+   `failed` or `cancelled`. Starting a new action cancels the running one. Use `cancel_action`
+   to stop.
+3. Read errors and adapt. Do not repeat a failing call unchanged. If a call returns a
+   game-thread timeout, the scene is loading or stalled: wait, call `get_state`, retry once.
+4. Verify with live data (`get_player`, `get_camera`, `get_actors`, `screenshot`) instead of
+   assuming. Actor/entity ids can change between scenes; re-query them.
+5. Prefer normal gameplay over cheats. `teleport_player`, `teleport_actor`, `kill_actor` and
+   `set_disguise` are shortcuts - do not use them when the user asks for a legit/no-teleport
+   run (e.g. Silent Assassin).
+
+## Moving around
+
+- `walk_to_xyz {x, y, z}` is the preferred movement tool: A* pathfinding on the game nav grid,
+  handles obstacles, stairs and floors, never teleports. `z` selects the floor (decks differ by
+  ~3 m); take z from `get_actors` / `list_items` / `get_player`. Result reports
+  `snapped_to_node` if the spot was not walkable.
+- `plan_path {x, y, z}` previews the route; `nav_grid_info` shows grid status. If the grid is
+  still being located after a load, retry shortly.
+- `walk_to` is straight-line only (short clear hops). `walk_path` takes manual waypoints.
+- Stuck or timed out while walking? Do NOT keep retrying the same target:
+  1. `cancel_action`, `screenshot`, `get_player`.
+  2. If a closed door/gate blocks you, face it and follow the on-screen prompt: `E` open/close,
+     `G` opens the item panel for the lockpick (then `Enter` = Use), `X` vaults low barriers,
+     `F` picks up / interacts.
+  3. If an NPC, car or gate leaf blocks the nav path, move aside/wait or approach from another
+     side; `plan_path` to a nearby intermediate point and continue from there.
+- If a tutorial/help popup paused the game ("Escorted Out", tips, etc.), press `Enter` to
+  dismiss it.
+
+## Camera, aim and shooting
+
+- `aim_at` turns the camera smoothly toward a point or an actor (`actor_name`/`actor_id`,
+  `part` = `head`/`torso`/`center`/`feet`). Take a screenshot when precision matters.
+- `shoot` aims (RMB) and fires `rounds` times. Never spray into crowds or near civilians or
+  non-targets; one clean shot is better. Confirm with `get_actor` (hp/alive/dead/pacified).
+- Do not start firefights with guards: alarms and combat ruin stealth runs. Break line of
+  sight, leave the area, or reload/restart if needed.
+
+## Outfits, restricted areas and witnesses
+
+- The HUD in screenshots is the ground truth: `TRESPASSING` (yellow) = your outfit is not
+  allowed here; `FOUND TRESPASSING`, `SEARCHING`, `COMPROMISED`, `HUNTED`, `COMBAT` (red) =
+  guards are onto you.
+- `get_area_intel` shows your outfit (AI category/flags), people nearby and whether they wear
+  the same outfit (a strong hint the disguise is legal here). `list_outfits` lists outfits
+  with AI category and access hints: Security/Bodyguard/Cop -> restricted/security zones;
+  Crew/Waiter/Mechanic/Chef -> service areas; Suit/guest -> public areas.
+- If you are trespassing: leave the zone, or change into an outfit appropriate for it
+  (matching what people/guards wear there). Do not linger, run or hide behind guards in
+  restricted areas.
+- If a guard catches you trespassing, the game pauses with an "Escorted Out" popup: press
+  `Enter`, comply and walk away. Do not fight or shoot.
+- Getting a disguise the normal way: knock an NPC out and take their outfit.
+  1. Use `find_subdue_targets` (ranks NPCs by isolation; `witness_radius`) or
+     `subdue_actor {dry_run: true}` to pick someone with no real actors watching. Only real AI
+     actors (from `get_actors`) matter; non-real crowd actors ignore you.
+  2. Position directly behind the NPC. For no-teleport runs, use `walk_to_xyz` + `aim_at`, then
+     `subdue_actor {teleport: false}` (or `press_key q` repeatedly). Otherwise `subdue_actor`
+     places you behind them itself.
+  3. Subduing needs Q mashed (default 18 taps). Wait a few seconds, then check `get_actor` for
+     `pacified: true`.
+  4. Walk to the body and press `T` to take the disguise; verify with `get_player.outfit`.
+  5. Unconscious bodies can be found later - knock people out out of sight, or move/hide the
+     body (drag with `B`).
+- `set_disguise` swaps outfits instantly (also from an actor with `from_actor`); only use it
+  when the user is fine with shortcuts.
+
+## Silent Assassin (when the user asks for SA rating)
+
+- Only the target may die. No non-target casualties, no bodies discovered, no alarms / combat.
+- Prefer accidents / poison / opportunity kills, or an isolated shot at the target with nobody
+  (real actor) in sight, then hide the body before anyone finds it.
+- Do not leave knocked-out or dead bodies in open, patrolled areas.
+- Avoid `kill_actor` (instant lethal) and public gunfire.
+- Verify the target is down with `get_actor`. `get_contract_info` shows the contract
+  objectives/targets and loadout from contract data; there is no live objective-state readout
+  yet.
+
+## Items and interactions
+
+- `list_items` (use `query`/`max_distance`) finds weapons, tools, keys and items; walk close
+  and press `F` when the pickup prompt appears.
+- `list_actions` lists scene interactions.
+- Context prompts: `F` interact/pickup, `E` open/close/use, `G` item use (lockpick ->
+  `Enter` Use), `X` vault, `Q` subdue (mash), `T` take disguise, `B` drag body, `C` crouch,
+  `Ctrl` instinct, `Shift` run, `RMB` aim, `LMB` shoot, `R` reload, `Tab` inventory.
+- While a popup/menu is open the game is paused and gameplay keys do nothing - press
+  `Enter`/`Esc` as the prompt says.
+
+## Input, focus and safety
+
+- Keyboard/mouse input goes through Windows SendInput and normally needs the HITMAN window in
+  the foreground. The mod does NOT steal focus by default (`steal_focus = false`).
+- If a tool returns `not_foreground` or "window is not in the foreground": call `focus_game`
+  only if the user is okay with the game being brought to the front; otherwise ask the user to
+  focus the game (or set `steal_focus = true` in `hitmanmcp.ini`).
+- `release_input` / `cancel_action` release anything held. If you used `set_paused` or
+  `set_time_scale`, restore normal values when done.
+- Do not speed up time with `set_time_scale` when you need precision - the AI keeps acting
+  during fast-forward.
+- Keep outputs small: use `query`/`limit` on `list_entities`, `list_actions`, `list_outfits`,
+  `list_items`; use `include_contract_data: false` or `max_depth` on `get_contract_info`.
+- Right after loading a scene the tool queue may briefly time out - wait for `get_state` and
+  retry once.
+
+## When you are stuck - checklist
+
+1. `get_state`: paused? loading? player present?
+2. `screenshot`, `get_player`, `get_camera`: where am I and what am I looking at?
+3. `get_action_status`: is a job running or failed, and what is the error?
+4. Path blocked: `cancel_action` -> `plan_path` -> intermediate waypoints / `walk_path` /
+   door or vault prompt.
+5. Popup paused the game: press `Enter` (or `Esc` per prompt).
+6. Target or actor moved: re-run `get_actors`, update ids/positions before aiming or acting.
+7. Repeated failures: stop and tell the user what is blocking you instead of spamming inputs.

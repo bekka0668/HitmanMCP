@@ -16,8 +16,22 @@ namespace InputTools {
     // Releases every keyboard key and mouse button tracked by this module.
     void ReleaseAll();
 
-    // Brings the HITMAN window to the foreground if needed. Returns true if it is in front.
+    // True if the mod is allowed to bring the game window to the foreground automatically
+    // when injecting input. Disabled by default (ini: [general] steal_focus = true enables).
+    void SetStealFocus(bool p_Enable);
+    bool StealFocusEnabled();
+
+    // Brings the HITMAN window to the foreground (explicit user/agent request via focus_game).
+    bool ForceForeground();
+
+    // Ensures the game is in front before injecting input. When p_Activate is true it only
+    // activates the window if StealFocusEnabled(); otherwise it just reports whether the
+    // game is in the foreground. Returns true if the game is in the foreground.
     bool EnsureForeground(bool p_Activate = true);
+
+    // Structured result used by input tools when the game is not in the foreground and
+    // focus stealing is disabled.
+    nlohmann::json NotForegroundResult(const nlohmann::json& p_Extra = nlohmann::json::object());
 
     HWND GetGameWindow();
     bool IsGameForeground();

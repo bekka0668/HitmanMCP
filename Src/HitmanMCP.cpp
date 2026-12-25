@@ -2,6 +2,7 @@
 
 #include "ExtraTools.h"
 #include "GameTools.h"
+#include "InputTools.h"
 #include "Log.h"
 
 #include <Windows.h>
@@ -22,7 +23,7 @@
 #include <ctime>
 
 namespace {
-    constexpr const char* c_ModVersion = "0.3.2";
+    constexpr const char* c_ModVersion = "0.4.0";
     constexpr int64_t c_DefaultPort = 8765;
     constexpr auto c_ToolCallTimeout = std::chrono::milliseconds(10000);
 
@@ -115,6 +116,11 @@ void HitmanMCP::Init() {
 
     // Settings are read from Retail/mods/HitmanMCP.ini, section [general].
     m_Enabled = GetSettingBool("general", "enabled", true);
+    // Focus policy: by default tools never bring the game window to the foreground on their
+    // own (so an alt-tabbed game stays in the background). focus_game still focuses on request.
+    m_StealFocus = GetSettingBool("general", "steal_focus", false);
+    InputTools::SetStealFocus(m_StealFocus);
+
     // Optional separate "MCP Requests" overlay window (live request feed for demos).
     m_ShowRequestWindow = GetSettingBool("general", "request_window", true);
     // When true (default) the window stays on screen (dimmed, game input unaffected) after
@@ -141,7 +147,8 @@ void HitmanMCP::Init() {
         ", host=", m_Host,
         ", port=", static_cast<unsigned>(m_Port),
         ", request_window=", m_ShowRequestWindow ? "true" : "false",
-        ", request_window_overlay=", m_RequestWindowOverlay ? "true" : "false"
+        ", request_window_overlay=", m_RequestWindowOverlay ? "true" : "false",
+        ", steal_focus=", m_StealFocus ? "true" : "false"
     ));
 
     if (!m_Enabled) {

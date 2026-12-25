@@ -1,5 +1,6 @@
 #include "McpServer.h"
 
+#include "AgentGuide.h"
 #include "Log.h"
 #include "RequestLog.h"
 
@@ -20,7 +21,7 @@
 namespace {
     constexpr const char* c_ServerName = "hitman-mcp";
     constexpr const char* c_ServerTitle = "Hitman MCP";
-    constexpr const char* c_ServerVersion = "0.3.2";
+    constexpr const char* c_ServerVersion = "0.4.0";
     constexpr const char* c_DefaultProtocolVersion = "2025-03-26";
     constexpr size_t c_MaxHeaderBytes = 64 * 1024;
     constexpr size_t c_MaxBodyBytes = 16 * 1024 * 1024;
@@ -682,12 +683,7 @@ void McpServer::HandleClient(const uintptr_t p_ClientSocket) {
                         { "title", c_ServerTitle },
                         { "version", c_ServerVersion }
                     } },
-                    { "instructions",
-                        "Local MCP server running inside HITMAN 3 (offline single-player only). "
-                        "It observes and controls the game through ZHMModSDK. "
-                        "Start with get_state and get_player to see whether a mission is loaded, "
-                        "use get_camera / get_actors to inspect the surroundings, and teleport_player "
-                        "or set_time_scale to move around. All tool calls execute on the game thread." }
+                    { "instructions", AgentGuide::Instructions() }
                 };
 
                 s_SendResponse(200, "application/json", DumpJson(MakeResultResponse(s_Id, s_Result)));

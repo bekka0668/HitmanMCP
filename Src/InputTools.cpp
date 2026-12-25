@@ -23,6 +23,7 @@ namespace {
     std::array<Clock, 256> g_KeyReleaseAt{};
     std::array<bool, 5> g_MouseDown{};
     std::array<Clock, 5> g_MouseReleaseAt{};
+    bool g_StealFocus = false;
 
     Clock NowMs() {
         return GetTickCount64();
@@ -158,6 +159,11 @@ namespace {
     }
 
     void SendKeyboardInput(const int p_Vk, const bool p_Down) {
+        // Never send keyboard input to whatever other app has focus. Input injection only
+        // works while HITMAN is the foreground window.
+        if (!InputTools::IsGameForeground()) {
+            return;
+        }
         const WORD s_Scan = static_cast<WORD>(MapVirtualKeyW(static_cast<UINT>(p_Vk), MAPVK_VK_TO_VSC));
         INPUT s_Input{};
         s_Input.type = INPUT_KEYBOARD;
@@ -170,6 +176,9 @@ namespace {
     }
 
     void SendMouseInput(const DWORD p_Flags, const int p_Dx, const int p_Dy, const DWORD p_Data) {
+        if (!InputTools::IsGameForeground()) {
+            return;
+        }
         INPUT s_Input{};
         s_Input.type = INPUT_MOUSE;
         s_Input.mi.dx = p_Dx;
@@ -269,7 +278,8 @@ namespace {
             { "cursor_screen", { { "x", s_Cursor.x }, { "y", s_Cursor.y } } },
             { "cursor_client", { { "x", s_Cursor.x - s_X }, { "y", s_Cursor.y - s_Y } } },
             { "held_keys_vk", s_Held },
-            { "held_mouse_buttons", s_MouseHeld }
+            { "held_mouse_buttons", s_MouseHeld },
+            { "steal_focus", g_StealFocus }
         };
     }
 }
@@ -311,46 +321,80 @@ namespace InputTools {
         return p_Width > 0 && p_Height > 0;
     }
 
-    bool EnsureForeground(const bool p_Activate) {
-        HWND s_Game = ResolveGameWindow();
-        if (s_Game == nullptr) {
-            return false;
+    namespace {
+        bool ActivateGameWindow() {
+            HWND s_Game = ResolveGameWindow();
+            if (s_Game == nullptr) {
+                return false;
+            }
+            if (IsGameForeground()) {
+                return true;
+            }
+
+            if (IsIconic(s_Game)) {
+                ShowWindow(s_Game, SW_RESTORE);
+            }
+            const HWND s_Foreground = GetForegroundWindow();
+            const DWORD s_ForegroundThread = s_Foreground ? GetWindowThreadProcessId(s_Foreground, nullptr) : 0;
+            const DWORD s_GameThread = GetWindowThreadProcessId(s_Game, nullptr);
+            const DWORD s_CurrentThread = GetCurrentThreadId();
+
+            const bool s_AttachForeground = s_ForegroundThread != 0 && s_ForegroundThread != s_CurrentThread &&
+                AttachThreadInput(s_CurrentThread, s_ForegroundThread, TRUE) != FALSE;
+            const bool s_AttachGame = s_GameThread != 0 && s_GameThread != s_CurrentThread &&
+                AttachThreadInput(s_CurrentThread, s_GameThread, TRUE) != FALSE;
+
+            SetWindowPos(s_Game, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+            SetWindowPos(s_Game, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+            BringWindowToTop(s_Game);
+            SetForegroundWindow(s_Game);
+            SetActiveWindow(s_Game);
+            SetFocus(s_Game);
+            SwitchToThisWindow(s_Game, TRUE);
+
+            if (s_AttachGame) {
+                AttachThreadInput(s_CurrentThread, s_GameThread, FALSE);
+            }
+            if (s_AttachForeground) {
+                AttachThreadInput(s_CurrentThread, s_ForegroundThread, FALSE);
+            }
+            return IsGameForeground();
         }
+    }
+
+    void SetStealFocus(const bool p_Enable) {
+        g_StealFocus = p_Enable;
+    }
+
+    bool StealFocusEnabled() {
+        return g_StealFocus;
+    }
+
+    bool ForceForeground() {
+        return ActivateGameWindow();
+    }
+
+    nlohmann::json NotForegroundResult(const nlohmann::json& p_Extra) {
+        nlohmann::json s_Result = p_Extra.is_object() ? p_Extra : nlohmann::json::object();
+        s_Result["ok"] = false;
+        s_Result["error"] = "not_foreground";
+        s_Result["game_foreground"] = false;
+        s_Result["hint"] = "The HITMAN window is not in the foreground, so the input was not sent (to avoid typing into another app). "
+            "Call focus_game to bring the game to the front if that is okay for the user, focus the game window yourself, "
+            "or set steal_focus = true in hitmanmcp.ini to let tools focus the game automatically.";
+        return s_Result;
+    }
+
+    bool EnsureForeground(const bool p_Activate) {
         if (IsGameForeground()) {
             return true;
         }
-        if (!p_Activate) {
+        // Focus stealing is opt-in (ini: steal_focus). By default the mod never yanks the
+        // game to the foreground; callers get a not_foreground error / focus_game tool instead.
+        if (!p_Activate || !g_StealFocus) {
             return false;
         }
-
-        if (IsIconic(s_Game)) {
-            ShowWindow(s_Game, SW_RESTORE);
-        }
-        const HWND s_Foreground = GetForegroundWindow();
-        const DWORD s_ForegroundThread = s_Foreground ? GetWindowThreadProcessId(s_Foreground, nullptr) : 0;
-        const DWORD s_GameThread = GetWindowThreadProcessId(s_Game, nullptr);
-        const DWORD s_CurrentThread = GetCurrentThreadId();
-
-        const bool s_AttachForeground = s_ForegroundThread != 0 && s_ForegroundThread != s_CurrentThread &&
-            AttachThreadInput(s_CurrentThread, s_ForegroundThread, TRUE) != FALSE;
-        const bool s_AttachGame = s_GameThread != 0 && s_GameThread != s_CurrentThread &&
-            AttachThreadInput(s_CurrentThread, s_GameThread, TRUE) != FALSE;
-
-        SetWindowPos(s_Game, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
-        SetWindowPos(s_Game, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
-        BringWindowToTop(s_Game);
-        SetForegroundWindow(s_Game);
-        SetActiveWindow(s_Game);
-        SetFocus(s_Game);
-        SwitchToThisWindow(s_Game, TRUE);
-
-        if (s_AttachGame) {
-            AttachThreadInput(s_CurrentThread, s_GameThread, FALSE);
-        }
-        if (s_AttachForeground) {
-            AttachThreadInput(s_CurrentThread, s_ForegroundThread, FALSE);
-        }
-        return IsGameForeground();
+        return ActivateGameWindow();
     }
 
     bool InjectKey(const std::string& p_Key, const bool p_Down) {
@@ -360,6 +404,9 @@ namespace InputTools {
         }
         const int s_Code = *s_Vk;
         if (p_Down) {
+            if (!IsGameForeground()) {
+                return false;
+            }
             if (g_KeyDown[s_Code]) {
                 return true;
             }
@@ -383,6 +430,9 @@ namespace InputTools {
             return false;
         }
         const int s_Code = *s_Vk;
+        if (!IsGameForeground()) {
+            return false;
+        }
         if (!g_KeyDown[s_Code]) {
             g_KeyDown[s_Code] = true;
             SendKeyboardInput(s_Code, true);
@@ -405,6 +455,9 @@ namespace InputTools {
     }
 
     bool InjectMouseAbsolute(const int p_ClientX, const int p_ClientY) {
+        if (!IsGameForeground()) {
+            return false;
+        }
         int s_Left = 0, s_Top = 0, s_Width = 0, s_Height = 0;
         if (!GetClientRectPx(s_Left, s_Top, s_Width, s_Height)) {
             return false;
@@ -428,6 +481,9 @@ namespace InputTools {
             return false;
         }
         if (p_Down) {
+            if (!IsGameForeground()) {
+                return false;
+            }
             if (g_MouseDown[s_Info->m_Index]) {
                 return true;
             }
@@ -446,11 +502,17 @@ namespace InputTools {
     }
 
     bool InjectMouseWheel(const int p_Delta) {
+        if (!IsGameForeground()) {
+            return false;
+        }
         SendMouseInput(MOUSEEVENTF_WHEEL, 0, 0, static_cast<DWORD>(static_cast<LONG>(p_Delta)));
         return true;
     }
 
     bool InjectText(const std::string& p_Text) {
+        if (!IsGameForeground()) {
+            return false;
+        }
         const int s_Count = MultiByteToWideChar(CP_UTF8, 0, p_Text.c_str(), static_cast<int>(p_Text.size()), nullptr, 0);
         if (s_Count <= 0) {
             return false;
@@ -529,6 +591,10 @@ namespace InputTools {
                 throw ToolArgs::Error("Unknown key name: '" + s_Key + "'.");
             }
             const bool s_Foreground = EnsureForeground();
+            if (!s_Foreground) {
+                p_Result = NotForegroundResult({ { "key", s_Key }, { "action", "press" }, { "hold_ms", s_Hold } });
+                return true;
+            }
             const bool s_Sent = InjectKeyTap(s_Key, static_cast<uint64_t>(s_Hold), true);
             p_Result = {
                 { "ok", s_Sent }, { "key", s_Key }, { "action", "press" }, { "hold_ms", s_Hold },
@@ -542,8 +608,15 @@ namespace InputTools {
                 throw ToolArgs::Error("Unknown key name: '" + s_Key + "'.");
             }
             const bool s_Foreground = EnsureForeground();
+            if (!s_Foreground) {
+                p_Result = NotForegroundResult({ { "key", s_Key }, { "action", "down" } });
+                return true;
+            }
             const bool s_Sent = InjectKey(s_Key, true);
-            p_Result = { { "ok", s_Sent }, { "key", s_Key }, { "action", "down" }, { "game_foreground", s_Foreground } };
+            p_Result = {
+                { "ok", s_Sent }, { "key", s_Key }, { "action", "down" },
+                { "game_foreground", s_Foreground }
+            };
             return true;
         }
         if (p_Name == "key_up") {
@@ -551,12 +624,25 @@ namespace InputTools {
             if (!ParseKey(s_Key)) {
                 throw ToolArgs::Error("Unknown key name: '" + s_Key + "'.");
             }
+            // key_up always clears our internal held state; the Windows key-up event is only
+            // sent while the game is in the foreground.
             const bool s_Sent = InjectKey(s_Key, false);
-            p_Result = { { "ok", s_Sent }, { "key", s_Key }, { "action", "up" } };
+            p_Result = { { "ok", s_Sent }, { "key", s_Key }, { "action", "up" }, { "game_foreground", IsGameForeground() } };
             return true;
         }
         if (p_Name == "move_mouse") {
             const bool s_Foreground = EnsureForeground();
+            if (!s_Foreground) {
+                nlohmann::json s_Extra;
+                if (ToolArgs::Has(p_Args, "x") || ToolArgs::Has(p_Args, "y")) {
+                    s_Extra = { { "mode", "absolute_client" }, { "x", ToolArgs::Number(p_Args, "x", false, 0.0) }, { "y", ToolArgs::Number(p_Args, "y", false, 0.0) } };
+                }
+                else {
+                    s_Extra = { { "mode", "relative" }, { "dx", ToolArgs::Number(p_Args, "dx", false, 0.0) }, { "dy", ToolArgs::Number(p_Args, "dy", false, 0.0) } };
+                }
+                p_Result = NotForegroundResult(s_Extra);
+                return true;
+            }
             if (ToolArgs::Has(p_Args, "x") || ToolArgs::Has(p_Args, "y")) {
                 const double s_X = ToolArgs::Number(p_Args, "x", false, 0.0);
                 const double s_Y = ToolArgs::Number(p_Args, "y", false, 0.0);
@@ -584,6 +670,15 @@ namespace InputTools {
                 throw ToolArgs::Error("Unknown mouse button: '" + s_Button + "'. Use left, right, middle, x1, or x2.");
             }
             const bool s_Foreground = EnsureForeground();
+            if (s_Action != "up" && !s_Foreground) {
+                nlohmann::json s_Extra = { { "button", s_Button }, { "action", s_Action } };
+                if (ToolArgs::Has(p_Args, "x") && ToolArgs::Has(p_Args, "y")) {
+                    s_Extra["x"] = ToolArgs::Number(p_Args, "x", true);
+                    s_Extra["y"] = ToolArgs::Number(p_Args, "y", true);
+                }
+                p_Result = NotForegroundResult(s_Extra);
+                return true;
+            }
             if (ToolArgs::Has(p_Args, "x") && ToolArgs::Has(p_Args, "y")) {
                 InjectMouseAbsolute(
                     static_cast<int>(std::lround(ToolArgs::Number(p_Args, "x", true))),
@@ -616,12 +711,20 @@ namespace InputTools {
         if (p_Name == "mouse_wheel") {
             const int s_Delta = static_cast<int>(ToolArgs::ClampedInt(p_Args, "delta", 120, -12000, 12000));
             const bool s_Foreground = EnsureForeground();
+            if (!s_Foreground) {
+                p_Result = NotForegroundResult({ { "delta", s_Delta } });
+                return true;
+            }
             p_Result = { { "ok", InjectMouseWheel(s_Delta) }, { "delta", s_Delta }, { "game_foreground", s_Foreground } };
             return true;
         }
         if (p_Name == "type_text") {
             const std::string s_Text = ToolArgs::String(p_Args, "text", true);
             const bool s_Foreground = EnsureForeground();
+            if (!s_Foreground) {
+                p_Result = NotForegroundResult({ { "length", s_Text.size() } });
+                return true;
+            }
             p_Result = { { "ok", InjectText(s_Text) }, { "length", s_Text.size() }, { "game_foreground", s_Foreground } };
             return true;
         }
@@ -631,7 +734,8 @@ namespace InputTools {
             return true;
         }
         if (p_Name == "focus_game") {
-            const bool s_Foreground = EnsureForeground(true);
+            // Explicit focus request always attempts activation (regardless of steal_focus).
+            const bool s_Foreground = ForceForeground();
             p_Result = { { "ok", s_Foreground }, { "game_foreground", s_Foreground } };
             if (!s_Foreground) {
                 p_Result["hint"] = "Windows refused to bring the game to the foreground. Click the game window once and retry.";
@@ -649,7 +753,7 @@ namespace InputTools {
         return nlohmann::json::parse(R"JSON([
             {
                 "name": "press_key",
-                "description": "Inject a keyboard tap into the game (Windows SendInput). Default hold is 80 ms; longer holds are released automatically by the per-frame tick. Key names: single characters (W, A, S, D, E, F, G, R, 1-9, etc.), shift/lshift/rshift, ctrl/lctrl/rctrl, alt/lalt/ralt, space, enter, esc, tab, backspace, delete, up/down/left/right, pageup, pagedown, home, end, insert, f1-f24, mouse names are separate. The game window is brought to the foreground first. Default HITMAN controls: WASD move, Shift run, Ctrl instinct, C crouch, E interact/use, F melee/subdue, G take disguise (hold), R reload, Tab inventory, RMB aim, LMB shoot/fire.",
+                "description": "Inject a keyboard tap into the game (Windows SendInput). Default hold is 80 ms; longer holds are released automatically by the per-frame tick. Key names: single characters (W, A, S, D, E, F, G, R, 1-9, etc.), shift/lshift/rshift, ctrl/lctrl/rctrl, alt/lalt/ralt, space, enter, esc, tab, backspace, delete, up/down/left/right, pageup, pagedown, home, end, insert, f1-f24, mouse names are separate. Input is only sent while the HITMAN window is in the foreground; focus stealing is disabled by default, so if the game is not focused the result is {ok:false, error:'not_foreground'} - call focus_game (if allowed) or set steal_focus=true in hitmanmcp.ini. Default HITMAN controls: WASD move, Shift run, Ctrl instinct, C crouch, E interact/use, F melee/subdue, G take disguise (hold), R reload, Tab inventory, RMB aim, LMB shoot/fire.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -662,7 +766,7 @@ namespace InputTools {
             },
             {
                 "name": "key_down",
-                "description": "Hold a keyboard key down until key_up or release_input. The key is also auto-released if the game loses foreground focus.",
+                "description": "Hold a keyboard key down until key_up or release_input. Only works while the HITMAN window is in the foreground (otherwise {ok:false, error:'not_foreground'}). The key is auto-released if the game loses foreground focus.",
                 "inputSchema": {
                     "type": "object",
                     "properties": { "key": { "type": "string" } },
@@ -682,7 +786,7 @@ namespace InputTools {
             },
             {
                 "name": "move_mouse",
-                "description": "Inject mouse movement. With dx/dy, sends relative movement (used for camera/look); with x/y, moves the cursor to an absolute client-area pixel (top-left origin). Brings the game to the foreground.",
+                "description": "Inject mouse movement. With dx/dy, sends relative movement (used for camera/look); with x/y, moves the cursor to an absolute client-area pixel (top-left origin). Only works while the HITMAN window is in the foreground (otherwise {ok:false, error:'not_foreground'}).",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -736,7 +840,7 @@ namespace InputTools {
             },
             {
                 "name": "focus_game",
-                "description": "Bring the HITMAN 3 window to the foreground so injected input reaches it.",
+                "description": "Bring the HITMAN 3 window to the foreground so injected input reaches it. This switches focus away from whatever app the user is using - only call it when the user is okay with that. (Tools do not steal focus automatically unless steal_focus = true in hitmanmcp.ini.)",
                 "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
             },
             {
