@@ -69,12 +69,23 @@ these rules in the MCP `initialize` instructions and exposes the full text via `
     hysteresis), and if the next stretch is watched while your current spot is safe it pauses
     up to 5 s (`stealth.waited_for_clear_ms`, `wait_events`, `replans` in the result). If no
     fully safe route exists the least-exposed route is used and the report says so.
-  - Best-effort geometric model, **not a guarantee of never being spotted**: no wall/cover
-    raycasts, no crouch/noise/lighting modelling, patrols move. Use screenshots +
-    `get_situation.alerts` + the reports together.
-- `plan_path {x, y, z, stealth?, avoid_trespass?, allow_trespass?}` previews the route and its
-  stealth report; `nav_grid_info` shows grid status. If the grid is still being located after a
-  load, retry shortly.
+  - **Line of sight**: by default (`line_of_sight=true`) engine raycasts from each observer's
+    eye to the nav node let static walls, crates, closed doors, cars and floors occlude the
+    cone (`stealth.los_raycasts` / `los_blocked`); `line_of_sight=false` turns the raycasts off.
+    Still best-effort, **not a guarantee of never being spotted**: crouch/noise/lighting/gaze
+    and moving patrols are not modelled. Use screenshots + `get_situation.alerts` + the
+    reports together.
+- `plan_path {x, y, z, stealth?, avoid_trespass?, allow_trespass?, line_of_sight?}` previews
+  the route and its stealth report (plus `doors_on_route`: opendoor actions within ~1.8 m of
+  the path, `door_count`); `nav_grid_info` shows grid status. If the grid is still being located
+  after a load, retry shortly.
+- **Doors in pathfinding**: `walk_to_xyz` defaults to `open_doors=true`: if the walk is
+  blocked near a door it turns to the door, presses `E` (Open) and re-plans. If the door still
+  blocks after a couple of tries the failure explains that it is probably LOCKED (`G` item
+  panel -> select lockpick -> `Enter`, or find the key, or route around). `open_doors=false`
+  disables this. A cooldown stops E being pressed twice on a door that is already open.
+- `crouch=true` toggles crouch (`C`) at the start of the walk if standing (result `crouched`);
+  `run=true` holds `Shift` - never run while dragging a body.
 - `walk_to` is straight-line only (short clear hops, no stealth routing). `walk_path` takes
   manual waypoints.
 - Stuck or timed out while walking? Do NOT keep retrying the same target:
@@ -86,6 +97,38 @@ these rules in the MCP `initialize` instructions and exposes the full text via `
      side; `plan_path` to a nearby intermediate point and continue from there.
 - If a tutorial/help popup paused the game ("Escorted Out", tips, etc.), press `Enter` to
   dismiss it.
+
+## Interaction layer (pick up, disguise, hide body, prompt reader)
+
+- `get_interaction_prompt {max_distance?, limit?, include_items?}` (sync) lists what you can
+  interact with around you right now: `prompts` with `kind` (action/item/actor), `prompt`,
+  `description`, `key` (suggested: `e` open/close/use/closet, `f` pick up, `t` take disguise,
+  `b` drag body, `q` subdue, `g` dump body or lockpick on Unlock then Enter), `position`,
+  `distance`, `angle_deg`, `in_front`; `primary` is the best in-view candidate.
+  `get_situation.prompts.primary` gives the top one too. Heuristic (not the exact HUD focus);
+  confirm with a screenshot if a key does nothing. In-world prompts look like
+  `[F] PICK UP / COIN`, `[E] OPEN`, `[B] DRAG`, `[T] DISGUISE`, `[G] DUMP` (hold), `[X] VAULT`.
+- `pick_up_item {item_id? | query?, walk?, max_tries?, reach?, ...walk flags}` (async job):
+  walks (stealth-aware) to the item if farther than ~1.4 m, aims at it, presses `F` and verifies
+  `picked: true` (result `item`, `held_item`, `tries`). Ids/queries come from `list_items` /
+  `get_situation.nearby.items`.
+- `take_disguise {actor_id? | actor_name?, walk?, ...walk flags}` (async job): legit
+  no-teleport disguise change from a subdued/dead NPC. Walks to ~0.85 m from the body, aims,
+  presses `T` and verifies the outfit key changed (`changed: true`, `outfit`,
+  `from_outfit_key`, `outfit_key`). Fails early if the actor is still conscious or has no
+  disguise left. The `[T] DISGUISE` prompt needs you within ~1.3 m and looking at the body.
+- `hide_body {actor_id? | actor_name?, walk?, dump_x/y/z?, dump_tolerance?, dump_reach?,
+  ...walk flags}` (async job): walks to the body, aims and presses `B` to drag (verified
+  `dragging: true`), walks to the nearest registered dump container (or explicit dump
+  coordinates; never runs while dragging), aims at the container face, HOLDS `G` (~1.8 s,
+  `[G] DUMP`) and verifies `hidden: true`. If the body was dropped on the way the dump step
+  fails with a hint to drag it again (`B` near the body).
+- `run_sequence` also accepts `pickup`, `take_disguise`, `drag_body`, `dump_body` steps.
+- `list_actions {query?, max_distance?, include_subactions?}` lists the scene action manager:
+  `opendoor`/`closedoor` (Open/Close/Unlock), `use` (Talk To, Place, Poison, Turn On, Trigger
+  Fire Alarm, End Mission...), `clothbundle`, `pickup`, with prompt text, input action name and
+  context/object positions. Use it to find doors, dump containers (the `Dump` subaction's
+  `object_position`), fuse boxes, etc.
 
 ## Camera, aim and shooting
 
@@ -213,12 +256,15 @@ these rules in the MCP `initialize` instructions and exposes the full text via `
 
 ## Items and interactions
 
-- `list_items` (use `query`/`max_distance`) finds weapons, tools, keys and items; walk close
-  and press `F` when the pickup prompt appears.
-- `list_actions` lists scene interactions.
-- Context prompts: `F` interact/pickup, `E` open/close/use, `G` item use (lockpick ->
-  `Enter` Use), `X` vault, `Q` subdue (mash), `T` take disguise, `B` drag body, `C` crouch,
-  `Ctrl` instinct, `Shift` run, `RMB` aim, `LMB` shoot, `R` reload, `Tab` inventory.
+- `list_items` (use `query`/`max_distance`) finds weapons, tools, keys and items; `pick_up_item`
+  does the walk/aim/`F`/verify loop for you.
+- `list_actions` lists scene interactions (doors, use, containers, dump spots); with
+  `include_subactions=true` it adds prompt text (Open/Close/Unlock/Dump/Enter...), action types
+  and object positions. `get_interaction_prompt` gives what is in reach right now + the key.
+- Context prompts: `F` pick up, `E` open/close/use, `G` hold to dump a dragged body / item use
+  panel for the lockpick (then `Enter`), `X` vault, `Q` subdue (mash), `T` take disguise,
+  `B` drag/drop body, `C` crouch, `Ctrl` instinct, `Shift` run, `RMB` aim, `LMB` shoot,
+  `R` reload, `Tab` inventory.
 - While a popup/menu is open the game is paused and gameplay keys do nothing - press
   `Enter`/`Esc` as the prompt says.
 

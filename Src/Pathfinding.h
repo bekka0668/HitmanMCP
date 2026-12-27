@@ -14,12 +14,16 @@ namespace Pathfinding {
     struct StealthOptions {
         bool m_Enabled = false;          // risk-weighted A* around actor vision cones
         bool m_AvoidTrespass = false;    // block nav nodes learned as restricted for OutfitKey
+        bool m_LineOfSight = true;       // occlusion raycasts: walls/cover block vision cones
         float m_ExposureScale = 1.0f;    // node cost = distance * (1 + risk * scale)
         std::string m_OutfitKey;         // current outfit kit id (for learned trespass nodes)
     };
 
     struct StealthReport {
         bool m_Enabled = false;
+        bool m_LineOfSight = true;        // occlusion raycasts were enabled
+        int m_LosRaycasts = 0;            // observer->node line-of-sight raycasts fired
+        int m_LosBlocked = 0;             // of those, blocked by static world geometry
         std::string m_RiskLevel = "none"; // none / low / medium / high
         int m_ObserversConsidered = 0;    // living real actors near the route
         int m_ExposedWaypoints = 0;       // path nodes inside someone's vision cone

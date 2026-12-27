@@ -1,6 +1,6 @@
 # HitmanMCP Roadmap
 
-Working notes for what to add or improve next. Current release: **v0.9.0** (57 tools) - ships the v0.8 + v0.9 scope below.
+Working notes for what to add or improve next. Current release: **v0.10.0** (61 tools) - ships the v0.8 + v0.9 + v0.10 scope below.
 
 Focus for the next versions is **reliability and awareness**, not adding more raw tools.
 
@@ -31,15 +31,23 @@ Shipped in 0.9.0:
 - **Learned trespass avoidance** - nav nodes are labelled legal/restricted per outfit from the live `trespassing` flag in `get_situation` and while walking; `avoid_trespass=true` (default) blocks entering known restricted nodes and fails with `blocked_by_trespass` when no legal route exists; walking into a new restricted area stops immediately with a `Trespassing detected` error and records the nodes.
 - `plan_path` / `walk_to_xyz` return a `stealth` report (`risk_level`, `exposed_waypoints`, `exposure_score`, `top_observer`, `known_restricted_nodes`, `blocked_by_trespass`, `waited_for_clear_ms`, `replans`, warnings).
 
-Still open for a later release (interaction layer, not stealth):
-- **Doors in pathfinding** - detect doors on the route, open unlocked ones automatically, report locked/blocked doors with the prompt to use.
-- **`pick_up_item`** - walk to a reachable spot, face the item, press `F`, verify it was picked up.
-- **`take_disguise` / `hide_body`** - proper context actions for `T` and body dragging instead of manual key presses.
-- **Optional run/crouch**, smoother entry into the final approach point.
-- **Prompt reader** - expose the current on-screen interaction prompt so the agent knows whether to press `E`, `F`, `G`, `X`, etc.
-- **Line-of-sight raycasts** for the stealth observer model and exact `ZTrespassingRuleEntity` zone evaluation (current trespass map is learned empirically; vision cones ignore walls/cover).
+## v0.10 - "Interaction layer" (shipped in 0.10.0)
 
-## v0.10 - "Mission-aware stealth"
+Shipped in 0.10.0 (finishes the v0.9 interaction scope; 61 tools):
+- **Prompt reader** - `get_interaction_prompt` and `get_situation.prompts.primary`: nearby interaction candidates with the suggested key (`e` open/close/use/closet, `f` pick up, `t` take disguise, `b` drag body, `g` dump body or lockpick, `q` subdue), built from `ZHM5ActionManager` actions/subactions + unowned items + nearby actors. `list_actions` gained `include_subactions` (prompt text, input action name, action-type flags, context/object positions).
+- **`pick_up_item`** - async job: stealth-aware walk to the item, aim at it, press `F`, verify the item is owned/in hand.
+- **`take_disguise`** - async job: legit no-teleport disguise from a subdued/dead NPC: walk to ~0.85 m, aim, press `T`, verify the outfit key changed; rejects conscious actors / no disguise left.
+- **`hide_body`** - async job: walk to the body, aim + `B` drag (verified), walk to the nearest registered dump container (or explicit coordinates), aim at the container, hold `G` (~1 s, `[G] DUMP`) and verify `hidden: true`.
+- **Doors in pathfinding** - `plan_path` reports `doors_on_route`; `walk_to_xyz` turns to a blocking door, presses `E` (Open), re-plans (cooldown prevents closing an already-open door); locked doors fail with the lockpick hint (`G` -> lockpick -> `Enter`).
+- **Run / crouch** - `walk_to_xyz` accepts `crouch=true` (toggles `C`, result `crouched`) and `run=true` (Shift); never runs while dragging a body.
+- **Line-of-sight raycasts** - `ZCollisionManager::RayCastClosestHit` from each observer's eye to the nav node occludes vision cones with static geometry (`line_of_sight=true` default, `stealth.los_raycasts` / `los_blocked`).
+
+Still open (not shipped):
+- **Exact `ZTrespassingRuleEntity` zone evaluation** - the trespass map is still learned empirically from the live flag.
+- **Body-drag edge cases** - sprinting through a door while dragging can leave the body behind; the dump step reports it with a hint instead of auto-recovering.
+- **HUD-exact prompt / alert text** - the prompt reader is a heuristic (action manager + items + actors), not the exact on-screen focus; VAULT/CLIMB-like movement prompts are not in the list.
+
+## v0.11 - "Mission-aware stealth"
 
 - **`get_mission_status`** - live objectives, target alive/pacified/dead, bodies found, alarms, rating status (depends on the HUD-state RE above).
 - **Richer `get_area_intel`** - live trespass risk, nearby witnesses, who is currently suspicious of you.
@@ -63,8 +71,6 @@ Still open for a later release (interaction layer, not stealth):
 
 ## Recommended order
 
-1. **v0.8 first**: ammo/reload, `equip_item`, `get_situation`, live alert/objective state, better action verification.
-2. Then **v0.9** interaction and door handling.
-3. Then **v0.10** mission-aware stealth.
-
-Most contained starting points: **ammo/reload** and **`equip_item`**.
+1. ~~v0.8~~ (shipped), ~~v0.9 stealth~~ (shipped), ~~v0.10 interaction layer~~ (shipped).
+2. Next: quality work that is cheap and visible - in-repo test scenarios, online guard, diagnostics.
+3. Then **v0.11** mission-aware stealth (needs the HUD-state / rating RE).

@@ -4,6 +4,7 @@
 
 #include <Glacier/TArray.h>
 #include <Glacier/ZActor.h>
+#include <Glacier/ZCollision.h>
 #include <Glacier/ZGrid.h>
 #include <Glacier/ZMath.h>
 #include <Glacier/ZOutfit.h>
@@ -460,6 +461,42 @@ namespace {
         std::string m_Name;
     };
 
+    // Line-of-sight occlusion: a static-world raycast from the observer's eye to the
+    // target point. If static geometry (walls, crates, closed doors, cars, floors) is hit
+    // before the target, the actor cannot see that spot even if it is inside the cone.
+    // Uses ZCollisionManager::RayCastClosestHit with the COLLIDE_WITH_STATIC ray layer.
+    // Verified field offsets in ZRayQueryOutput: m_bHasHit at +46, m_nT at +32 (0..1 along
+    // the ray).
+    int g_LosRaycasts = 0;
+    int g_LosBlocked = 0;
+
+    bool HasLineOfSight(const SVector3& p_From, const SVector3& p_To) {
+        ZCollisionManager* s_Collision = Globals::CollisionManager ? *Globals::CollisionManager : nullptr;
+        if (!s_Collision) {
+            return true;
+        }
+        ZRayQueryInput s_Input{};
+        s_Input.m_vFrom = float4(p_From.x, p_From.y, p_From.z, 1.0f);
+        s_Input.m_vTo = float4(p_To.x, p_To.y, p_To.z, 1.0f);
+        s_Input.m_nRayFilter = 9; // eRayLayer_COLLIDE_WITH_STATIC
+        s_Input.m_eType = ECollidablesType::ECST_STATIC_ONLY;
+        s_Input.m_eRayDetailLevel = ERayDetailLevel::RAYDETAILS_NONE;
+        ZRayQueryOutput s_Output{};
+        const bool s_Returned = s_Collision->RayCastClosestHit(s_Input, &s_Output);
+        const auto* s_Bytes = reinterpret_cast<const uint8_t*>(&s_Output);
+        const bool s_HasHit = s_Bytes[46] != 0;
+        float s_T = 1.0f;
+        std::memcpy(&s_T, s_Bytes + 32, sizeof(s_T));
+        ++g_LosRaycasts;
+        // Ignore hits right at the ray origin (observer standing against geometry) and at
+        // the very end (the target itself); anything in between blocks sight.
+        if (s_Returned && s_HasHit && s_T > 0.04f && s_T < 0.94f) {
+            ++g_LosBlocked;
+            return false;
+        }
+        return true;
+    }
+
     std::vector<Observer> CollectObservers() {
         std::vector<Observer> s_Observers;
         if (!Globals::ActorManager) {
@@ -539,7 +576,8 @@ namespace {
     float ComputeRisk(
         const std::vector<Observer>& p_Observers,
         const SVector3& p_Position,
-        Pathfinding::ExposureInfo* p_Info = nullptr
+        Pathfinding::ExposureInfo* p_Info = nullptr,
+        const bool p_LineOfSight = true
     ) {
         Pathfinding::ExposureInfo s_Info;
         s_Info.m_NearestObserverDistance = -1.0f;
@@ -554,7 +592,15 @@ namespace {
                 continue;
             }
             const float s_Cos = s_Dist > 0.35f ? (s_Dx * s_Observer.m_Forward.x + s_Dy * s_Observer.m_Forward.y) / s_Dist : 1.0f;
-            const bool s_InCone = s_Cos >= s_Observer.m_HalfFovCos;
+            bool s_InCone = s_Cos >= s_Observer.m_HalfFovCos;
+            if (s_InCone && p_LineOfSight) {
+                // Occlusion: raycast from the observer's eye to the target's torso height.
+                const SVector3 s_Eye(s_Observer.m_Position.x, s_Observer.m_Position.y, s_Observer.m_Position.z + 1.55f);
+                const SVector3 s_Target(p_Position.x, p_Position.y, p_Position.z + 1.25f);
+                if (!HasLineOfSight(s_Eye, s_Target)) {
+                    s_InCone = false;
+                }
+            }
             float s_Risk = 0.0f;
             if (s_InCone) {
                 const float s_Closeness = 1.0f - s_Dist / s_Observer.m_Range;
@@ -731,8 +777,12 @@ namespace Pathfinding {
     ) {
         const bool s_Stealth = p_Options != nullptr && p_Options->m_Enabled;
         const bool s_AvoidTrespass = p_Options != nullptr && p_Options->m_AvoidTrespass;
+        const bool s_LineOfSight = p_Options == nullptr || p_Options->m_LineOfSight;
+        g_LosRaycasts = 0;
+        g_LosBlocked = 0;
         StealthReport s_Report;
         s_Report.m_Enabled = s_Stealth;
+        s_Report.m_LineOfSight = s_LineOfSight;
         auto s_Fail = [p_Error, p_Report, &s_Report](const std::string& p_Message) {
             if (p_Error != nullptr) {
                 *p_Error = p_Message;
@@ -779,7 +829,7 @@ namespace Pathfinding {
             float& s_Cached = s_RiskCache[static_cast<size_t>(p_Node)];
             if (s_Cached < 0.0f) {
                 const SGWaypoint* s_Node = s_Grid->GetNode(static_cast<unsigned short>(p_Node));
-                s_Cached = ComputeRisk(s_Observers, ToVec(s_Node->vPos), nullptr);
+                s_Cached = ComputeRisk(s_Observers, ToVec(s_Node->vPos), nullptr, s_LineOfSight);
             }
             return s_Cached;
         };
@@ -889,6 +939,9 @@ namespace Pathfinding {
             }
         }
 
+        s_Report.m_LosRaycasts = g_LosRaycasts;
+        s_Report.m_LosBlocked = g_LosBlocked;
+
         if (!s_Found) {
             SVector3 s_NearestNodePos{};
             const int s_Nearest = FindNearestNodeImpl(s_Grid, p_To, 0.0f, &s_NearestNodePos);
@@ -946,7 +999,7 @@ namespace Pathfinding {
                     s_Report.m_PathLength += s_EdgeLen;
                     if (s_Stealth) {
                         ExposureInfo s_Info;
-                        ComputeRisk(s_Observers, s_CurPos, &s_Info);
+                        ComputeRisk(s_Observers, s_CurPos, &s_Info, s_LineOfSight);
                         if (s_Info.m_Risk > 0.25f) {
                             ++s_Report.m_ExposedWaypoints;
                             s_Report.m_ExposureScore += s_Info.m_Risk * s_EdgeLen;
@@ -1015,7 +1068,7 @@ namespace Pathfinding {
         (void)p_OutfitKey;
         ExposureInfo s_Info;
         const std::vector<Observer> s_Observers = CollectObservers();
-        ComputeRisk(s_Observers, p_Position, &s_Info);
+        ComputeRisk(s_Observers, p_Position, &s_Info, true);
         return s_Info;
     }
 

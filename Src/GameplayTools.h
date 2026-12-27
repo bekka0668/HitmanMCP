@@ -3,6 +3,7 @@
 #include <nlohmann/json.hpp>
 
 #include <string>
+#include <vector>
 
 namespace GameplayTools {
     nlohmann::json ListTools();
@@ -47,4 +48,44 @@ namespace GameplayTools {
     // and the player's live trespassing flag.
     std::string GetPlayerOutfitKey();
     bool IsPlayerTrespassingNow();
+    nlohmann::json GetPlayerOutfitJson();
+
+    // World item lookup for pick_up_item: by entity id (decimal string) or by title/item-id
+    // substring among unowned world items (nearest to the player first).
+    struct ItemTargetInfo {
+        bool m_Found = false;
+        bool m_Owned = false;
+        bool m_HasPosition = false;
+        bool m_Firearm = false;
+        bool m_Illegal = false;
+        uint64_t m_EntityId = 0;
+        std::string m_Title;
+        std::string m_ItemId;
+        float m_X = 0.0f;
+        float m_Y = 0.0f;
+        float m_Z = 0.0f;
+        std::string m_Error;
+    };
+    ItemTargetInfo FindItemTarget(const std::string& p_ItemId, const std::string& p_Query, bool p_IncludeOwned = false);
+
+    // Interaction data from the scene's ZHM5ActionManager.
+    struct DoorActionInfo {
+        float m_X = 0.0f;
+        float m_Y = 0.0f;
+        float m_Z = 0.0f;
+        bool m_HasUnlockPrompt = false;
+    };
+    std::vector<DoorActionInfo> GetDoorActions();
+
+    struct DumpSpotInfo {
+        float m_X = 0.0f;
+        float m_Y = 0.0f;
+        float m_Z = 0.0f;
+    };
+    std::vector<DumpSpotInfo> GetDumpBodySpots();
+
+    // Nearby interaction candidates ("prompt reader"): visible action-manager subaction
+    // prompts (doors/use/containers/dump/closet), unowned items (pick up) and bodies
+    // (take disguise/drag body) around the player, with a suggested key for each.
+    nlohmann::json GetInteractionPromptJson(double p_MaxDistance = 3.0, int p_Limit = 8, bool p_IncludeItems = true);
 }

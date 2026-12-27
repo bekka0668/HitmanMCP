@@ -14,6 +14,7 @@
 #include <Glacier/ZActor.h>
 #include <Glacier/ZAction.h>
 #include <Glacier/ZAIGameState.h>
+#include <Glacier/ZCameraEntity.h>
 #include <Glacier/ZContentKitManager.h>
 #include <Glacier/ZContract.h>
 #include <Glacier/ZEntity.h>
@@ -1114,6 +1115,101 @@ namespace {
         };
     }
 
+    const char* ActionTypeFlagsText(const int32_t p_Value) {
+        // EActionType is a bitmask of AT_* flags.
+        static const std::pair<int32_t, const char*> s_Names[] = {
+            { 1, "opendoor" }, { 2, "closedoor" }, { 4, "pickup" }, { 8, "generic" }, { 16, "remote" },
+            { 32, "outfit" }, { 64, "clothbundle" }, { 128, "dragbody" }, { 256, "retrieve_from_container" },
+            { 1024, "hero_movement" }, { 2048, "swapitem" }, { 4096, "dumpbody" }, { 8192, "coup_de_grace" },
+            { 16384, "interaction_group" }, { 32768, "use_normal" }, { 65536, "stashpoint_pickup" },
+            { 131072, "enter_closet" }, { 262144, "exit_closet" }, { 524288, "enter_safezone" },
+            { 1048576, "exit_safezone" }, { 2097152, "cancel" }, { 4194304, "container_flush_body" },
+            { 16777216, "place_item_in_container" }, { 33554432, "use_down" }, { 67108864, "use_hold" },
+            { 134217728, "context_action" }, { 268435456, "interruptible_tap" }, { 536870912, "item_container" },
+            { 1073741824, "use_quick" }
+        };
+        static thread_local std::string s_Buffer;
+        s_Buffer.clear();
+        int32_t s_Remaining = p_Value;
+        if (s_Remaining < 0) {
+            s_Buffer = "item_interaction";
+            s_Remaining &= 0x7fffffff;
+            if (s_Remaining != 0) s_Buffer += "|";
+        }
+        for (const auto& s_Entry : s_Names) {
+            if ((s_Remaining & s_Entry.first) != 0) {
+                if (!s_Buffer.empty()) s_Buffer += "|";
+                s_Buffer += s_Entry.second;
+                s_Remaining &= ~s_Entry.first;
+            }
+        }
+        if (s_Remaining != 0) {
+            if (!s_Buffer.empty()) s_Buffer += "|";
+            s_Buffer += std::to_string(s_Remaining);
+        }
+        if (s_Buffer.empty()) return "invalid";
+        return s_Buffer.c_str();
+    }
+
+    const char* InputActionFlagName(const int p_Value) {
+        switch (p_Value) {
+            case 0: return "Perform";
+            case 8: return "Pickup";
+            case 17: return "Door";
+            case 40: return "ActivatePropQuick";
+            case 41: return "ActivateProp";
+            case 43: return "ActivatePropHold";
+            case 44: return "ActivatePropSecondary";
+            case 56: return "CloseCombat";
+            case 57: return "Fiberwire";
+            case 64: return "ShowItem";
+            case 65: return "Reload";
+            case 68: return "TakeDisguise";
+            case 70: return "DragDropBody";
+            case 72: return "DumpBody";
+            case 74: return "SneakToggle";
+            case 76: return "ActivateRun";
+            case 78: return "InstinctMode";
+            case 80: return "Throw";
+            default: return nullptr;
+        }
+    }
+
+    std::string InputActionFlagText(const int p_Value) {
+        if (const char* s_Name = InputActionFlagName(p_Value)) {
+            return s_Name;
+        }
+        return "input_" + std::to_string(p_Value);
+    }
+
+    nlohmann::json SubactionJson(const ZSubaction* p_Sub) {
+        nlohmann::json s_Json = {
+            { "prompt", ToStd(p_Sub->m_sPromptText) },
+            { "prompt_passive", ToStd(p_Sub->m_sPromptTextPassive) },
+            { "description", ToStd(p_Sub->m_sPromptDescriptionText) },
+            { "input_action", static_cast<int32_t>(p_Sub->m_eInputAction) },
+            { "input_action_name", InputActionFlagText(static_cast<int>(p_Sub->m_eInputAction)) },
+            { "action_type", static_cast<int32_t>(p_Sub->m_eActionType) },
+            { "action_type_name", ActionTypeFlagsText(static_cast<int32_t>(p_Sub->m_eActionType)) },
+            { "any_angle", static_cast<bool>(p_Sub->m_bCanBeOperatedFromAnyAngle) },
+            { "has_usable_condition", static_cast<bool>(p_Sub->m_rUsableCondition) },
+            { "has_visible_condition", static_cast<bool>(p_Sub->m_rVisibleCondition) },
+            { "has_ready_condition", static_cast<bool>(p_Sub->m_rReadyCondition) }
+        };
+        if (p_Sub->m_bOverrideInteractionRange) {
+            s_Json["override_range"] = p_Sub->m_fOverrideInteractionRangeValue;
+        }
+        SVector3 s_Pos{};
+        if (p_Sub->m_rContextLocation.m_entityRef && GetEntityPosition(p_Sub->m_rContextLocation.m_entityRef, s_Pos)) {
+            s_Json["context_position"] = Vec3Json(s_Pos);
+        }
+        if (p_Sub->m_Object && GetEntityPosition(p_Sub->m_Object, s_Pos)) {
+            s_Json["object_id"] = std::to_string(GetEntityId(p_Sub->m_Object));
+            s_Json["object_position"] = Vec3Json(s_Pos);
+        }
+        return s_Json;
+    }
+
     nlohmann::json ToolListActions(const nlohmann::json& p_Args) {
         if (!Globals::HM5ActionManager) {
             throw ToolArgs::Error("Action manager is not available yet.");
@@ -1122,6 +1218,7 @@ namespace {
         const bool s_HasMaxDistance = ToolArgs::Has(p_Args, "max_distance");
         const double s_MaxDistance = s_HasMaxDistance ? ToolArgs::Number(p_Args, "max_distance", true) : 0.0;
         const int s_Limit = static_cast<int>(ToolArgs::ClampedInt(p_Args, "limit", 50, 1, 2000));
+        const bool s_IncludeSubactions = ToolArgs::Bool(p_Args, "include_subactions", false, false);
         const std::optional<SVector3> s_PlayerPos = TryGetPlayerPosition();
         const auto& s_Actions = Globals::HM5ActionManager->m_Actions;
 
@@ -1139,8 +1236,21 @@ namespace {
             }
             const std::string s_Name = ToStd(s_Action->m_sActionName);
             const std::string s_DefaultItem = ToStd(s_Action->m_sDefaultItemName);
+            const size_t s_SubCount = static_cast<size_t>(s_Action->m_aSubactions.size());
+            nlohmann::json s_Subs = nlohmann::json::array();
+            std::string s_PromptHaystack;
+            for (size_t j = 0; j < s_SubCount; ++j) {
+                const ZSubaction* s_Sub = s_Action->m_aSubactions[j].m_pInterfaceRef;
+                if (!s_Sub) {
+                    continue;
+                }
+                s_PromptHaystack += "\n" + ToStd(s_Sub->m_sPromptText) + "\n" + ToStd(s_Sub->m_sPromptDescriptionText);
+                if (s_IncludeSubactions) {
+                    s_Subs.push_back(SubactionJson(s_Sub));
+                }
+            }
             if (!s_Query.empty()) {
-                const std::string s_Haystack = ToLower(s_Name + "\n" + s_DefaultItem);
+                const std::string s_Haystack = ToLower(s_Name + "\n" + s_DefaultItem + s_PromptHaystack);
                 if (s_Haystack.find(s_Query) == std::string::npos) {
                     continue;
                 }
@@ -1166,13 +1276,22 @@ namespace {
                 { "default_item", s_DefaultItem },
                 { "object_id", std::to_string(GetEntityId(s_Action->m_Object)) },
                 { "action_type", static_cast<int32_t>(s_Action->m_eActionType) },
-                { "visible", static_cast<bool>(s_Action->m_bVisible) }
+                { "action_type_name", ActionTypeFlagsText(static_cast<int32_t>(s_Action->m_eActionType)) },
+                { "visible", static_cast<bool>(s_Action->m_bVisible) },
+                { "subaction_count", static_cast<int>(s_SubCount) }
             };
             if (s_HasPosition) {
                 s_Json["position"] = Vec3Json(s_Position);
             }
+            SVector3 s_PromptPos{};
+            if (s_Action->m_3dPromptPosition.m_entityRef && GetEntityPosition(s_Action->m_3dPromptPosition.m_entityRef, s_PromptPos)) {
+                s_Json["prompt_position"] = Vec3Json(s_PromptPos);
+            }
             if (s_PlayerPos.has_value() && s_HasPosition) {
                 s_Json["distance"] = s_Distance;
+            }
+            if (s_IncludeSubactions) {
+                s_Json["subactions"] = std::move(s_Subs);
             }
             s_Results.push_back({ s_Distance, std::move(s_Json) });
         }
@@ -1979,6 +2098,12 @@ namespace {
         if (s_Result["objectives"]["all_completed"].get<bool>()) {
             s_Hints.push_back("All contract objectives are completed - leave the mission area / reach an exit to finish, unless you still want to explore for a better rating.");
         }
+        // Prompt reader: nearest interaction candidates around the player (keyboard hint + target).
+        const nlohmann::json s_Prompts = GameplayTools::GetInteractionPromptJson(3.0, 5, true);
+        s_Result["prompts"] = {
+            { "count", s_Prompts.value("count", 0) },
+            { "primary", s_Prompts.contains("primary") ? s_Prompts["primary"] : nlohmann::json(nullptr) }
+        };
         if (!s_Hints.empty()) {
             s_Result["hints"] = std::move(s_Hints);
         }
@@ -2051,6 +2176,447 @@ namespace GameplayTools {
             return false;
         }
         return static_cast<bool>(Globals::GameStatsManager->m_gameState.m_bTrespassing);
+    }
+
+    nlohmann::json GetPlayerOutfitJson() {
+        return PlayerOutfitJson();
+    }
+
+    ItemTargetInfo FindItemTarget(const std::string& p_ItemId, const std::string& p_Query, const bool p_IncludeOwned) {
+        ItemTargetInfo s_Info;
+        if (!Globals::EntityManager) {
+            s_Info.m_Error = "Entity manager is not available yet.";
+            return s_Info;
+        }
+        const std::string s_QueryLower = ToLower(p_Query);
+        const std::optional<SVector3> s_PlayerPos = TryGetPlayerPosition();
+        double s_BestScore = (std::numeric_limits<double>::max)();
+        for (const auto& s_Pair : Globals::EntityManager->m_Entities) {
+            const ZEntityRef& s_Ref = s_Pair.second;
+            if (!s_Ref) {
+                continue;
+            }
+            ZHM5Item* s_Item = s_Ref.QueryInterface<ZHM5Item>();
+            if (!s_Item) {
+                continue;
+            }
+            const uint64_t s_Id = GetEntityId(s_Ref);
+            const bool s_Owned = s_Item->m_pOwner != nullptr;
+            if (!p_IncludeOwned && s_Owned) {
+                continue;
+            }
+            std::string s_Title;
+            std::string s_ItemId;
+            if (const ZItemConfigDescriptor* s_Desc = s_Item->m_pItemConfigDescriptor) {
+                s_Title = ToStd(s_Desc->m_sTitle);
+                s_ItemId = GuidToString(s_Desc->m_ItemID);
+            }
+            if (!p_ItemId.empty()) {
+                if (std::to_string(s_Id) != p_ItemId) {
+                    continue;
+                }
+            }
+            else if (!s_QueryLower.empty()) {
+                if (ToLower(s_Title + "\n" + s_ItemId).find(s_QueryLower) == std::string::npos) {
+                    continue;
+                }
+            }
+            SVector3 s_Pos{};
+            const bool s_HasPos = GetEntityPosition(s_Ref, s_Pos);
+            double s_Score = s_HasPos ? 0.0 : 1e6;
+            if (s_HasPos && s_PlayerPos.has_value()) {
+                s_Score = Distance3D(s_Pos, *s_PlayerPos);
+            }
+            if (s_Score >= s_BestScore) {
+                continue;
+            }
+            s_BestScore = s_Score;
+            s_Info.m_Found = true;
+            s_Info.m_EntityId = s_Id;
+            s_Info.m_Title = s_Title;
+            s_Info.m_ItemId = s_ItemId;
+            s_Info.m_Owned = s_Owned;
+            s_Info.m_HasPosition = s_HasPos;
+            s_Info.m_Firearm = s_Ref.QueryInterface<IFirearm>() != nullptr;
+            s_Info.m_Illegal = s_Item->m_pItemConfigDescriptor ? IsItemIllegal(s_Item->m_pItemConfigDescriptor) : false;
+            if (s_HasPos) {
+                s_Info.m_X = s_Pos.x;
+                s_Info.m_Y = s_Pos.y;
+                s_Info.m_Z = s_Pos.z;
+            }
+            if (!p_ItemId.empty()) {
+                break;
+            }
+        }
+        if (!s_Info.m_Found) {
+            if (!p_ItemId.empty()) {
+                s_Info.m_Error = "No item with entity id " + p_ItemId + " exists in the current scene (it may have been picked up/removed).";
+            }
+            else {
+                s_Info.m_Error = "No unowned world item matches '" + p_Query + "'. Use list_items to see nearby items.";
+            }
+        }
+        return s_Info;
+    }
+
+    std::vector<DoorActionInfo> GetDoorActions() {
+        std::vector<DoorActionInfo> s_Doors;
+        if (!Globals::HM5ActionManager) {
+            return s_Doors;
+        }
+        for (ZHM5Action* s_Action : Globals::HM5ActionManager->m_Actions) {
+            if (!s_Action) {
+                continue;
+            }
+            const int32_t s_Type = static_cast<int32_t>(s_Action->m_eActionType);
+            if ((s_Type & 1) == 0) {
+                continue; // opendoor actions only
+            }
+            SVector3 s_Pos{};
+            if (!s_Action->m_Object || !GetEntityPosition(s_Action->m_Object, s_Pos)) {
+                continue;
+            }
+            bool s_Unlock = false;
+            for (size_t j = 0; j < static_cast<size_t>(s_Action->m_aSubactions.size()); ++j) {
+                const ZSubaction* s_Sub = s_Action->m_aSubactions[j].m_pInterfaceRef;
+                if (!s_Sub) {
+                    continue;
+                }
+                if (ToLower(ToStd(s_Sub->m_sPromptText)).find("unlock") != std::string::npos) {
+                    s_Unlock = true;
+                }
+            }
+            bool s_Dup = false;
+            for (DoorActionInfo& s_Existing : s_Doors) {
+                if (std::hypot(s_Existing.m_X - s_Pos.x, s_Existing.m_Y - s_Pos.y) < 0.35f && std::fabs(s_Existing.m_Z - s_Pos.z) < 0.5f) {
+                    s_Existing.m_HasUnlockPrompt = s_Existing.m_HasUnlockPrompt || s_Unlock;
+                    s_Dup = true;
+                    break;
+                }
+            }
+            if (!s_Dup) {
+                s_Doors.push_back({ s_Pos.x, s_Pos.y, s_Pos.z, s_Unlock });
+            }
+        }
+        return s_Doors;
+    }
+
+    std::vector<DumpSpotInfo> GetDumpBodySpots() {
+        std::vector<DumpSpotInfo> s_Spots;
+        if (!Globals::HM5ActionManager) {
+            return s_Spots;
+        }
+        for (ZHM5Action* s_Action : Globals::HM5ActionManager->m_Actions) {
+            if (!s_Action) {
+                continue;
+            }
+            for (size_t j = 0; j < static_cast<size_t>(s_Action->m_aSubactions.size()); ++j) {
+                const ZSubaction* s_Sub = s_Action->m_aSubactions[j].m_pInterfaceRef;
+                if (!s_Sub) {
+                    continue;
+                }
+                if ((static_cast<int32_t>(s_Sub->m_eActionType) & 4096) == 0) {
+                    continue; // AT_DUMPBODY
+                }
+                SVector3 s_Pos{};
+                if (!s_Sub->m_Object || !GetEntityPosition(s_Sub->m_Object, s_Pos)) {
+                    continue;
+                }
+                bool s_Dup = false;
+                for (const DumpSpotInfo& s_Existing : s_Spots) {
+                    if (std::hypot(s_Existing.m_X - s_Pos.x, s_Existing.m_Y - s_Pos.y) < 0.35f && std::fabs(s_Existing.m_Z - s_Pos.z) < 0.5f) {
+                        s_Dup = true;
+                        break;
+                    }
+                }
+                if (!s_Dup) {
+                    s_Spots.push_back({ s_Pos.x, s_Pos.y, s_Pos.z });
+                }
+            }
+        }
+        return s_Spots;
+    }
+
+    static bool GetPromptCameraForward(SVector3& p_Forward) {
+        if (!Functions::GetCurrentCamera) {
+            return false;
+        }
+        ZCameraEntity* s_Camera = Functions::GetCurrentCamera->Call();
+        if (!s_Camera) {
+            return false;
+        }
+        const SMatrix s_Matrix = s_Camera->GetObjectToWorldMatrix();
+        const float s_Fx = -s_Matrix.ZAxis.x;
+        const float s_Fy = -s_Matrix.ZAxis.y;
+        const float s_Len = std::hypot(s_Fx, s_Fy);
+        if (!(s_Len > 0.01f)) {
+            return false;
+        }
+        p_Forward = SVector3(s_Fx / s_Len, s_Fy / s_Len, 0.0f);
+        return true;
+    }
+
+    static std::string SuggestedKeyForPrompt(const std::string& p_Prompt, const int32_t p_Type) {
+        const std::string s_Lower = ToLower(p_Prompt);
+        if (s_Lower.find("unlock") != std::string::npos) {
+            return "g"; // lockpick: G opens the item use panel, then Enter = Use
+        }
+        if (s_Lower == "pick up" || s_Lower == "pickup" || (p_Type & 4)) return "f";
+        if (s_Lower.find("disguise") != std::string::npos || (p_Type & 32)) return "t";
+        if (s_Lower.find("drag") != std::string::npos || (p_Type & 128)) return "b";
+        if (s_Lower == "subdue") return "q";
+        if (s_Lower.find("dump") != std::string::npos || (p_Type & 4096)) return "g"; // [G] DUMP verified in-game
+        return "e";
+    }
+
+    nlohmann::json GetInteractionPromptJson(const double p_MaxDistance, const int p_Limit, const bool p_IncludeItems) {
+        nlohmann::json s_Prompts = nlohmann::json::array();
+        const std::optional<SVector3> s_PlayerPos = TryGetPlayerPosition();
+        if (!s_PlayerPos.has_value()) {
+            return { { "ok", true }, { "count", 0 }, { "primary", nullptr }, { "prompts", s_Prompts }, { "note", "No local player is available right now." } };
+        }
+        SVector3 s_CamFwd{};
+        const bool s_HasFwd = GetPromptCameraForward(s_CamFwd);
+
+        struct Candidate {
+            double m_Score = 1e9;
+            int m_Order = 0;
+            nlohmann::json m_Json;
+        };
+        std::vector<Candidate> s_Candidates;
+        int s_Order = 0;
+        auto s_Add = [&](const SVector3& p_Pos, const double p_Dist, const nlohmann::json& p_Json, const std::string& p_Prompt, const bool p_Heuristic) {
+            double s_Angle = 0.0;
+            bool s_InFront = true;
+            if (s_HasFwd) {
+                const float s_Dx = p_Pos.x - s_PlayerPos->x;
+                const float s_Dy = p_Pos.y - s_PlayerPos->y;
+                const float s_Len = std::hypot(s_Dx, s_Dy);
+                if (s_Len > 0.05f) {
+                    const float s_Dot = (s_Dx * s_CamFwd.x + s_Dy * s_CamFwd.y) / s_Len;
+                    s_Angle = std::acos(std::max(-1.0f, std::min(1.0f, s_Dot))) * 57.2957795;
+                    s_InFront = s_Angle <= 60.0;
+                }
+            }
+            nlohmann::json s_Json = p_Json;
+            s_Json["prompt"] = p_Prompt;
+            s_Json["position"] = Vec3Json(p_Pos);
+            s_Json["distance"] = p_Dist;
+            s_Json["angle_deg"] = s_Angle;
+            s_Json["in_front"] = s_InFront;
+            if (p_Heuristic) {
+                s_Json["heuristic"] = true;
+            }
+            s_Json["key"] = SuggestedKeyForPrompt(p_Prompt, s_Json.value("subaction_type_flags", 0));
+            if (p_Prompt == "Subdue") {
+                s_Json["key"] = "q";
+            }
+            if (ToLower(p_Prompt).find("unlock") != std::string::npos) {
+                s_Json["key_sequence"] = "g, enter";
+            }
+            Candidate s_C;
+            s_C.m_Score = p_Dist + s_Angle / 45.0 + (s_InFront ? 0.0 : 6.0);
+            s_C.m_Order = s_Order++;
+            s_C.m_Json = std::move(s_Json);
+            s_Candidates.push_back(std::move(s_C));
+        };
+
+        // 1) Action manager: doors, use/containers, dump/closet, outfits ...
+        if (Globals::HM5ActionManager) {
+            struct Seen { std::string m_Prompt; std::string m_Action; SVector3 m_Pos; };
+            std::vector<Seen> s_Seen;
+            for (ZHM5Action* s_Action : Globals::HM5ActionManager->m_Actions) {
+                if (!s_Action) {
+                    continue;
+                }
+                const std::string s_ActionName = ToStd(s_Action->m_sActionName);
+                SVector3 s_ActionPos{};
+                const bool s_HasActionPos = s_Action->m_Object && GetEntityPosition(s_Action->m_Object, s_ActionPos);
+                for (size_t j = 0; j < static_cast<size_t>(s_Action->m_aSubactions.size()); ++j) {
+                    const ZSubaction* s_Sub = s_Action->m_aSubactions[j].m_pInterfaceRef;
+                    if (!s_Sub) {
+                        continue;
+                    }
+                    const std::string s_Prompt = ToStd(s_Sub->m_sPromptText);
+                    if (s_Prompt.empty()) {
+                        continue;
+                    }
+                    const std::string s_PromptLower = ToLower(s_Prompt);
+                    if (s_PromptLower == "leave" || s_PromptLower == "close") {
+                        continue; // exit-closet / close-door prompts are only relevant when already inside/at an open door
+                    }
+                    SVector3 s_Pos{};
+                    bool s_HasPos = false;
+                    if (s_Sub->m_rContextLocation.m_entityRef && GetEntityPosition(s_Sub->m_rContextLocation.m_entityRef, s_Pos)) {
+                        s_HasPos = true;
+                    }
+                    else if (s_Sub->m_Object && GetEntityPosition(s_Sub->m_Object, s_Pos)) {
+                        s_HasPos = true;
+                    }
+                    else if (s_HasActionPos) {
+                        s_Pos = s_ActionPos;
+                        s_HasPos = true;
+                    }
+                    if (!s_HasPos) {
+                        continue;
+                    }
+                    const double s_Dist = Distance3D(s_Pos, *s_PlayerPos);
+                    if (s_Dist > p_MaxDistance) {
+                        continue;
+                    }
+                    bool s_Dup = false;
+                    for (const Seen& s_Old : s_Seen) {
+                        if (s_Old.m_Prompt == s_Prompt && s_Old.m_Action == s_ActionName &&
+                            std::hypot(s_Old.m_Pos.x - s_Pos.x, s_Old.m_Pos.y - s_Pos.y) < 0.35f && std::fabs(s_Old.m_Pos.z - s_Pos.z) < 0.5f) {
+                            s_Dup = true;
+                            break;
+                        }
+                    }
+                    if (s_Dup) {
+                        continue;
+                    }
+                    s_Seen.push_back({ s_Prompt, s_ActionName, s_Pos });
+                    const int32_t s_TypeFlags = static_cast<int32_t>(s_Sub->m_eActionType);
+                    nlohmann::json s_Json = {
+                        { "kind", "action" },
+                        { "action", s_ActionName },
+                        { "description", ToStd(s_Sub->m_sPromptDescriptionText) },
+                        { "subaction_type", ActionTypeFlagsText(s_TypeFlags) },
+                        { "subaction_type_flags", s_TypeFlags },
+                        { "visible", static_cast<bool>(s_Action->m_bVisible) }
+                    };
+                    if (!s_Json["description"].get<std::string>().empty() && ToLower(s_Prompt) == "unlock") {
+                        s_Json["description"] = s_Json["description"].get<std::string>() + " (locked - use the lockpick from the item panel or find a key)";
+                    }
+                    s_Add(s_Pos, s_Dist, s_Json, s_Prompt, false);
+                }
+            }
+        }
+
+        // 2) Unowned world items: pick up with F.
+        if (p_IncludeItems && Globals::EntityManager) {
+            for (const auto& s_Pair : Globals::EntityManager->m_Entities) {
+                const ZEntityRef& s_Ref = s_Pair.second;
+                if (!s_Ref) {
+                    continue;
+                }
+                ZHM5Item* s_Item = s_Ref.QueryInterface<ZHM5Item>();
+                if (!s_Item || s_Item->m_pOwner) {
+                    continue;
+                }
+                SVector3 s_Pos{};
+                if (!GetEntityPosition(s_Ref, s_Pos)) {
+                    continue;
+                }
+                const double s_Dist = Distance3D(s_Pos, *s_PlayerPos);
+                if (s_Dist > p_MaxDistance) {
+                    continue;
+                }
+                std::string s_Title;
+                std::string s_ItemId;
+                bool s_Illegal = false;
+                if (const ZItemConfigDescriptor* s_Desc = s_Item->m_pItemConfigDescriptor) {
+                    s_Title = ToStd(s_Desc->m_sTitle);
+                    s_ItemId = GuidToString(s_Desc->m_ItemID);
+                    s_Illegal = IsItemIllegal(s_Desc);
+                }
+                nlohmann::json s_Json = {
+                    { "kind", "item" },
+                    { "id", std::to_string(GetEntityId(s_Ref)) },
+                    { "description", s_Title },
+                    { "title", s_Title },
+                    { "item_id", s_ItemId },
+                    { "illegal", s_Illegal },
+                    { "firearm", s_Ref.QueryInterface<IFirearm>() != nullptr }
+                };
+                s_Add(s_Pos, s_Dist, s_Json, "Pick up", false);
+            }
+        }
+
+        // 3) Nearby actors: bodies (take disguise T / drag body B) and very close living actors (subdue Q).
+        if (Globals::ActorManager) {
+            for (const auto& s_Entry : Globals::ActorManager->m_activatedActors) {
+                ZActor* s_Actor = s_Entry.m_pInterfaceRef;
+                if (!s_Actor) {
+                    continue;
+                }
+                SVector3 s_Pos{};
+                if (!GetActorPositionInWorld(s_Actor, s_Pos)) {
+                    continue;
+                }
+                const double s_Dist = Distance3D(s_Pos, *s_PlayerPos);
+                if (s_Dist > p_MaxDistance) {
+                    continue;
+                }
+                if (s_Actor->IsAlive() && !s_Actor->IsPacified()) {
+                    if (!static_cast<bool>(s_Actor->m_bCrowdCharacter) && s_Dist <= 1.8) {
+                        nlohmann::json s_Json = {
+                            { "kind", "actor" },
+                            { "actor", ToStd(s_Actor->GetActorName()) },
+                            { "runtime_id", s_Actor->m_nActorRuntimeId },
+                            { "description", "conscious actor" }
+                        };
+                        s_Add(s_Pos, s_Dist, s_Json, "Subdue", true);
+                    }
+                    continue;
+                }
+                std::string s_Name = ToStd(s_Actor->GetActorName());
+                if (s_Name.empty()) {
+                    s_Name = ToStd(s_Actor->m_sActorName);
+                }
+                std::string s_Outfit;
+                if (const ZGlobalOutfitKit* s_Kit = s_Actor->m_rOutfit.m_pInterfaceRef) {
+                    s_Outfit = ToStd(s_Kit->m_sTitle);
+                }
+                if (!static_cast<bool>(s_Actor->m_bBlockDisguisePickup) && !static_cast<bool>(s_Actor->m_bNude)) {
+                    nlohmann::json s_Json = {
+                        { "kind", "actor" },
+                        { "actor", s_Name },
+                        { "outfit", s_Outfit },
+                        { "description", "disguise: " + s_Outfit }
+                    };
+                    s_Add(s_Pos, s_Dist, s_Json, "Take disguise", false);
+                }
+                if (!static_cast<bool>(s_Actor->m_bBodyHidden) && !static_cast<bool>(s_Actor->m_bIsBeingDragged)) {
+                    nlohmann::json s_Json = {
+                        { "kind", "actor" },
+                        { "actor", s_Name },
+                        { "outfit", s_Outfit },
+                        { "description", "body" }
+                    };
+                    s_Add(s_Pos, s_Dist, s_Json, "Drag body", false);
+                }
+            }
+        }
+
+        std::sort(s_Candidates.begin(), s_Candidates.end(), [](const Candidate& p_A, const Candidate& p_B) {
+            if (p_A.m_Score != p_B.m_Score) {
+                return p_A.m_Score < p_B.m_Score;
+            }
+            return p_A.m_Order < p_B.m_Order;
+        });
+        const int s_Limit = (std::max)(1, p_Limit);
+        nlohmann::json s_Primary = nullptr;
+        for (size_t i = 0; i < s_Candidates.size(); ++i) {
+            if (static_cast<int>(i) >= s_Limit) {
+                break;
+            }
+            if (s_Primary.is_null() && (s_Candidates[i].m_Json.value("in_front", true) || !s_HasFwd)) {
+                s_Primary = s_Candidates[i].m_Json;
+            }
+            s_Prompts.push_back(s_Candidates[i].m_Json);
+        }
+        if (s_Primary.is_null() && !s_Prompts.empty()) {
+            s_Primary = s_Prompts[0];
+        }
+        return {
+            { "ok", true },
+            { "count", s_Candidates.size() },
+            { "max_distance", p_MaxDistance },
+            { "primary", s_Primary },
+            { "prompts", s_Prompts },
+            { "note", "Heuristic prompt reader built from ZHM5ActionManager actions/subactions, unowned world items and nearby actors, filtered to max_distance and ranked by view angle + distance. It lists what you can interact with right now and the suggested key (e=open/close/use/closet, f=pick up, t=take disguise, b=drag body, q=subdue, g=dump body or lockpick on Unlock then Enter). The real HUD decides per-frame focus; some prompts (e.g. Vault/Climb, weapon draw) are not in this list. Confirm with a screenshot when a key does nothing." }
+        };
     }
 
     bool IsHoldingFirearm() {
@@ -2273,13 +2839,14 @@ namespace GameplayTools {
             },
             {
                 "name": "list_actions",
-                "description": "List interaction actions registered in the scene's action manager (ZHM5ActionManager): action name, default item name, target object entity id, world position, and distance to the player, nearest first. Filter by 'query' substring and 'max_distance'. Use the positions to walk/aim at things and interact with the interact key (f/e/g).",
+                "description": "List interaction actions registered in the scene's action manager (ZHM5ActionManager): action name (opendoor/closedoor/use/pickup/clothbundle/...), action_type_name flags, default item name, target object entity id, world position, distance to the player (nearest first), visible flag and subaction_count. With include_subactions=true each action also carries its ZSubaction list: prompt text, description, input_action_name (Pickup/Door/TakeDisguise/DragDropBody/DumpBody/...), action_type_name, context_position and object_position. Filter by 'query' substring (action name, default item name or prompt text) and 'max_distance'. This is also the data behind get_interaction_prompt.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "query": { "type": "string", "description": "Case-insensitive substring filter on action name or default item name." },
+                        "query": { "type": "string", "description": "Case-insensitive substring filter on action name, default item name or prompt text." },
                         "max_distance": { "type": "number", "minimum": 0, "description": "Only include actions within this many metres of the player." },
-                        "limit": { "type": "integer", "minimum": 1, "maximum": 2000, "description": "Default 50." }
+                        "limit": { "type": "integer", "minimum": 1, "maximum": 2000, "description": "Default 50." },
+                        "include_subactions": { "type": "boolean", "description": "Include the subaction list (prompt text, input action, context position). Default false." }
                     },
                     "additionalProperties": false
                 }

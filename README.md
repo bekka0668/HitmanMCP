@@ -2,7 +2,7 @@
 
 An in-game **MCP (Model Context Protocol) server** for [HITMAN 3](https://store.steampowered.com/app/1659040/) (World of Assassination, game build 3.300.1.0), built as a plugin for [ZHMModSDK](https://github.com/OrfeasZ/ZHMModSDK) 4.2.1.
 
-It lets an AI agent observe and play the local single-player game: input injection, screenshots, stealth-aware nav-grid pathfinding (avoids guards/enforcer vision cones and learned trespass areas), aiming/shooting, ammo/reload, item equipping, disguises, subduing NPCs, live alerts/objectives, mission intel and more (57 tools) - plus built-in agent rules/playbook so it doesn't do dumb stuff.
+It lets an AI agent observe and play the local single-player game: input injection, screenshots, stealth-aware nav-grid pathfinding (guards/enforcer vision cones occluded by line-of-sight raycasts, learned trespass areas, doors opened on the way), aiming/shooting, ammo/reload, item equipping, picking up items, taking disguises, dragging and hiding bodies, crouching/running, a prompt reader, subduing NPCs, live alerts/objectives, mission intel and more (61 tools) - plus built-in agent rules/playbook so it doesn't do dumb stuff.
 
 > **Offline / single-player only.** The server binds to `127.0.0.1`. Do not use it to cheat on official online servers.
 
@@ -66,7 +66,7 @@ node Tools/mcp_client.mjs list
 node Tools/mcp_client.mjs call get_state
 ```
 
-Health check: `GET http://127.0.0.1:8765/health` → `{"status":"ok","version":"0.9.0",...}`
+Health check: `GET http://127.0.0.1:8765/health` → `{"status":"ok","version":"0.10.0",...}`
 
 ---
 
@@ -189,13 +189,14 @@ The server ships rules so an AI agent plays sensibly instead of brute-forcing:
 - Full playbook: tool **`get_agent_guide`** (movement, stuck recovery, doors/popups, trespassing/outfits, witness checks, Silent Assassin do's and don'ts, focus safety).
 - Agent Skill: copy [Skills/hitman/SKILL.md](Skills/hitman/SKILL.md) into your agent's skills folder (e.g. `.claude/skills/hitman/` or `~/.config/opencode/skills/hitman/`), or simply ask: "fetch the hitman skill from the HitmanMCP repo and use it".
 
-## What the AI can do (57 tools)
+## What the AI can do (61 tools)
 
 | Group | Tools |
 | --- | --- |
 | Core | `get_state`, `get_player`, `teleport_player`, `get_camera`, `get_actors`, `get_actor`, `teleport_actor`, `get_time_scale`, `set_time_scale`, `set_paused`, `set_player_invincible`, `world_to_screen`, `screen_to_world`, `get_agent_guide` |
 | Input & screen | `press_key`, `key_down`, `key_up`, `move_mouse`, `mouse_button`, `mouse_wheel`, `type_text`, `release_input`, `focus_game`, `get_input_state`, `screenshot` |
-| Automation | `walk_to_xyz` (pathfinding, no teleport), `plan_path`, `nav_grid_info`, `walk_to`, `walk_path`, `aim_at`, `shoot`, `equip_item`, `run_sequence`, `get_action_status`, `cancel_action` |
+| Automation | `walk_to_xyz` (pathfinding, no teleport; stealth, doors, crouch, run), `plan_path`, `nav_grid_info`, `walk_to`, `walk_path`, `aim_at`, `shoot`, `equip_item`, `run_sequence`, `get_action_status`, `cancel_action` |
+| Interaction | `get_interaction_prompt` (prompt reader: what is in reach + suggested key), `pick_up_item` (walk + aim + `F` + verify), `take_disguise` (walk + `T` + verify outfit), `hide_body` (walk + `B` drag + walk to container + hold `G` dump + verify) |
 | Reflection | `list_entities`, `get_entity`, `set_entity_property`, `signal_entity_pin`, `list_types` |
 | Gameplay | `get_situation`, `list_outfits`, `set_disguise`, `find_subdue_targets`, `get_area_intel`, `kill_actor`, `subdue_actor`, `revive_actor`, `list_items`, `list_actions`, `get_player_inventory` (held item, illegal flag, ammo), `reload`, `holster_item` |
 | Mission | `get_contract_info`, `list_entrances`, `list_stashpoints` |
@@ -206,7 +207,10 @@ Quick tips for the agent:
 - Call `get_state` first; once in a mission, `get_situation` gives one compact snapshot of scene/player, held item + ammo, live **alerts** (clear/trespassing/suspicious/compromised/searching/hunted), live **objectives** (in_progress/completed/failed), nearby actors/items and hints. Use `screenshot` / `get_camera` / `get_actors` when you need the scene itself.
 - Prefer `walk_to_xyz` over teleporting; it plans over the game's nav grid and works across floors/stairs. It is **stealth-aware by default** (`stealth=true`, `avoid_trespass=true`, `wait_if_exposed=true`): A* weights nav nodes inside living actors' vision cones (active enforcers highest, then guards, then civilians), avoids nav nodes learned as trespassing for your current outfit, re-plans as actors move, and pauses briefly when the next stretch is watched. `plan_path` previews the route with a `stealth` report (`risk_level`, `exposed_waypoints`, `exposure_score`, `top_observer`, `known_restricted_nodes`, `blocked_by_trespass`). If no legal route exists, change disguise or pass `allow_trespass=true`; `stealth=false` gives the old shortest-distance route. Targets that are not on the walkable floor (items on counters/tables/planks) snap to the nearest reachable nav node on your side (`snapped_to_node: true`, then press F to pick up); stuck walks back up + sidestep and re-plan automatically.
 - **Enforcers see through disguises**: `get_situation.nearby.living_enforcers_within_radius` / `nearest_enforcer`, `get_actors` (`is_enforcer` / `sees_through_disguise`) and `get_area_intel.enforcers_within_radius` tell you who recognizes you in the current outfit. Avoid them, wait them out, or take them out.
-- **Trespass memory**: restricted nav nodes are learned per outfit from the live `trespassing` flag (`get_situation.trespass_memory`). Planning avoids them; crossing into a new restricted area makes the walk stop with a `Trespassing detected` error and marks nearby nodes restricted. Unknown areas are still explored live. Vision cones are a geometric approximation (no wall/cover raycasts or crouch/noise model) - a planning aid, not a guarantee.
+- **Trespass memory**: restricted nav nodes are learned per outfit from the live `trespassing` flag (`get_situation.trespass_memory`). Planning avoids them; crossing into a new restricted area makes the walk stop with a `Trespassing detected` error and marks nearby nodes restricted. Unknown areas are still explored live.
+- **Line of sight**: vision cones are occluded by static world geometry via engine raycasts from each observer's eye to the nav node (`line_of_sight=true` by default, `stealth.los_raycasts` / `los_blocked`); `line_of_sight=false` turns the rays off. Still a planning aid, not a guarantee (crouch/noise/lighting and moving patrols are not modelled).
+- **Doors in pathfinding**: `plan_path` lists `doors_on_route` (`door_count`); `walk_to_xyz` (`open_doors=true` default) turns to a blocking door, presses `E` (Open) and re-plans; if the door stays closed the failure explains that it is locked (`G` item panel -> lockpick -> `Enter`, or find the key). `crouch=true` toggles crouch (`C`); `run=true` holds Shift (never while dragging a body).
+- **Interaction layer**: `get_interaction_prompt` (and `get_situation.prompts.primary`) tells the agent what it can interact with right now and the key (`e` open/close/use, `f` pick up, `t` disguise, `b` drag body, `g` dump/lockpick, `q` subdue). `pick_up_item`, `take_disguise` and `hide_body` are verified async jobs (walk -> aim -> key -> check the game state changed) and the legit no-teleport alternative to `set_disguise` / manual `F`/`T`/`B`/`G` key presses. `list_actions` with `include_subactions=true` exposes the action manager prompts, types and positions.
 - Automation tools start a job and return immediately - poll `get_action_status` until `done` or `failed`. `equip_item` (equip an inventory item by name, or `firearm: true` for any gun) is also async.
 - Before sneaking/subduing, check `get_area_intel` (outfits) and `find_subdue_targets` / `subdue_actor` with `dry_run: true` (witnesses).
 - `get_player_inventory` / `get_situation` show the item in hand, whether it is an **illegal item** (red HUD badge) or a **firearm**, and live gun ammo (`in_magazine`, `magazine_capacity`, `in_pocket`). Items are never holstered automatically by default (`auto_holster_illegal = false`); use `holster_item` (H) at any time to put one away, or opt in with `auto_holster_illegal = true`.

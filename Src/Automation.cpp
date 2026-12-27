@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <optional>
 #include <string>
 #include <vector>
@@ -80,7 +81,11 @@ namespace {
         WalkXyz,
         AimAt,
         Shoot,
-        EquipItem
+        EquipItem,
+        PickUp,
+        TakeDisguise,
+        DragBody,
+        DumpBody
     };
 
     const char* StepTypeName(const StepType p_Type) {
@@ -95,6 +100,10 @@ namespace {
             case StepType::AimAt: return "aim_at";
             case StepType::Shoot: return "shoot";
             case StepType::EquipItem: return "equip_item";
+            case StepType::PickUp: return "pickup";
+            case StepType::TakeDisguise: return "take_disguise";
+            case StepType::DragBody: return "drag_body";
+            case StepType::DumpBody: return "dump_body";
             default: return "unknown";
         }
     }
@@ -143,6 +152,7 @@ namespace {
         bool m_Stealth = false;
         bool m_AvoidTrespass = false;
         bool m_WaitIfExposed = false;
+        bool m_LineOfSight = true;
 
         // AimAt / Shoot
         TargetSpec m_Target;
@@ -159,6 +169,16 @@ namespace {
         std::string m_ItemQuery;
         bool m_MatchFirearm = false;
         int m_MaxCycles = 12;
+
+        // Walk extras
+        bool m_Crouch = false;      // toggle crouch on at the start of the walk (C)
+        bool m_OpenDoors = true;    // when blocked near a door, turn to it and press E, then re-plan
+
+        // Interaction steps (pickup / take_disguise / drag_body / dump_body)
+        std::string m_InteractId;       // item entity id (decimal) or actor id (decimal)
+        std::string m_InteractQuery;    // item title query or actor name
+        float m_Reach = 3.0f;           // max distance to the target before giving up
+        int m_MaxTries = 4;
     };
 
     struct StepState {
@@ -214,6 +234,26 @@ namespace {
         std::vector<std::string> m_SeenItemKeys;
         std::vector<std::string> m_SeenItemTitles;
         bool m_AlreadyEquipped = false;
+        // Interaction steps (pickup / take_disguise / drag_body / dump_body).
+        int m_InteractPhase = 0;
+        int m_InteractTries = 0;
+        uint64_t m_InteractAt = 0;
+        uint64_t m_TargetEntity = 0;
+        std::string m_OutfitBefore;
+        SVector3 m_TargetPoint{};
+        // Walk: crouch init + door assist.
+        int m_CrouchInitDone = 0; // 0 = not started, 1 = done, 2 = waiting after first C tap, 3 = waiting after re-tap
+        float m_CrouchHeightBefore = 0.0f;
+        uint64_t m_CrouchAt = 0;
+        bool m_CrouchActive = false;
+        int m_DoorPhase = 0;
+        int m_DoorTries = 0;
+        bool m_DoorAttempted = false;
+        uint64_t m_DoorAt = 0;
+        SVector3 m_DoorPoint{};
+        SVector3 m_LastDoorPoint{};
+        bool m_HasLastDoor = false;
+        uint64_t m_DoorCooldownUntil = 0; // do not press E again at the same door for a while (it may already be open)
         // Pathfinding waypoints for walk_xyz (computed on the game thread when the step starts).
         std::vector<SVector3> m_PathPoints;
         size_t m_PathIndex = 0;
@@ -466,6 +506,7 @@ namespace {
             const double s_DefaultTolerance = s_Pathfind ? 0.55 : 0.6;
             s_Step.m_Tolerance = static_cast<float>(ClampF(static_cast<float>(ToolArgs::Number(p_Obj, "tolerance", false, s_DefaultTolerance)), 0.05f, 50.0f));
             s_Step.m_Run = ToolArgs::Bool(p_Obj, "run", false, false);
+            s_Step.m_Crouch = ToolArgs::Bool(p_Obj, "crouch", false, false);
             s_Step.m_TeleportIfStuck = s_Pathfind ? false : ToolArgs::Bool(p_Obj, "teleport_if_stuck", false, false);
             s_Step.m_TimeoutMs = ToolArgs::ClampedInt(p_Obj, "timeout_ms", s_Pathfind ? 60000 : 30000, 100, 600000);
             if (s_Pathfind) {
@@ -475,6 +516,51 @@ namespace {
                     s_Step.m_AvoidTrespass = !ToolArgs::Bool(p_Obj, "allow_trespass", true, false);
                 }
                 s_Step.m_WaitIfExposed = ToolArgs::Bool(p_Obj, "wait_if_exposed", false, true);
+                s_Step.m_LineOfSight = ToolArgs::Bool(p_Obj, "line_of_sight", false, true);
+                s_Step.m_OpenDoors = ToolArgs::Bool(p_Obj, "open_doors", false, true);
+            }
+            return s_Step;
+        }
+        if (s_Type == "pickup" || s_Type == "pick_up" || s_Type == "pick_up_item") {
+            s_Step.m_Type = StepType::PickUp;
+            if (ToolArgs::Has(p_Obj, "item_id")) {
+                s_Step.m_InteractId = p_Obj["item_id"].is_string() ? p_Obj["item_id"].get<std::string>() : std::to_string(ToolArgs::UInt64(p_Obj, "item_id", true));
+            }
+            for (const char* s_Key : { "query", "item", "title", "name" }) {
+                if (ToolArgs::Has(p_Obj, s_Key)) {
+                    s_Step.m_InteractQuery = ToolArgs::String(p_Obj, s_Key, true);
+                    break;
+                }
+            }
+            if (s_Step.m_InteractId.empty() && s_Step.m_InteractQuery.empty()) {
+                throw ToolArgs::Error("pickup requires 'item_id' (entity id from list_items) or 'query' (item title substring).");
+            }
+            s_Step.m_Reach = static_cast<float>(ClampF(static_cast<float>(ToolArgs::Number(p_Obj, "reach", false, 3.0)), 0.5f, 10.0f));
+            s_Step.m_MaxTries = static_cast<int>(ToolArgs::ClampedInt(p_Obj, "max_tries", 4, 1, 12));
+            s_Step.m_TimeoutMs = ToolArgs::ClampedInt(p_Obj, "timeout_ms", 15000, 100, 120000);
+            return s_Step;
+        }
+        if (s_Type == "take_disguise" || s_Type == "drag_body" || s_Type == "dump_body") {
+            s_Step.m_Type = s_Type == "take_disguise" ? StepType::TakeDisguise : (s_Type == "drag_body" ? StepType::DragBody : StepType::DumpBody);
+            const bool s_HasId = ToolArgs::Has(p_Obj, "actor_id") || ToolArgs::Has(p_Obj, "id");
+            const bool s_HasName = ToolArgs::Has(p_Obj, "actor_name") || ToolArgs::Has(p_Obj, "name");
+            if (s_HasId) {
+                s_Step.m_InteractId = std::to_string(ToolArgs::UInt64(p_Obj, ToolArgs::Has(p_Obj, "actor_id") ? "actor_id" : "id", true));
+            }
+            else if (s_HasName) {
+                s_Step.m_InteractQuery = ToolArgs::String(p_Obj, ToolArgs::Has(p_Obj, "actor_name") ? "actor_name" : "name", true);
+            }
+            else {
+                throw ToolArgs::Error(std::string(s_Type) + " requires 'actor_id' or 'actor_name' of a subdued/dead actor.");
+            }
+            s_Step.m_Reach = static_cast<float>(ClampF(static_cast<float>(ToolArgs::Number(p_Obj, "reach", false, 3.0)), 0.5f, 10.0f));
+            s_Step.m_MaxTries = static_cast<int>(ToolArgs::ClampedInt(p_Obj, "max_tries", 4, 1, 12));
+            const int64_t s_DefaultTimeout = s_Step.m_Type == StepType::DragBody ? 16000 : (s_Step.m_Type == StepType::DumpBody ? 45000 : 18000);
+            s_Step.m_TimeoutMs = ToolArgs::ClampedInt(p_Obj, "timeout_ms", s_DefaultTimeout, 100, 120000);
+            if (s_Step.m_Type == StepType::DumpBody) {
+                s_Step.m_Tx = static_cast<float>(ToolArgs::Number(p_Obj, "x", true));
+                s_Step.m_Ty = static_cast<float>(ToolArgs::Number(p_Obj, "y", true));
+                s_Step.m_Tz = static_cast<float>(ToolArgs::Number(p_Obj, "z", true));
             }
             return s_Step;
         }
@@ -522,7 +608,7 @@ namespace {
             s_Step.m_TimeoutMs = ToolArgs::ClampedInt(p_Obj, "timeout_ms", static_cast<int64_t>(s_Step.m_MaxCycles) * 3000 + 6000, 100, 180000);
             return s_Step;
         }
-        throw ToolArgs::Error("Unknown sequence step type: '" + s_Type + "'. Supported: key, mousemove, mousebutton, mousewheel, wait, walk_to, walk_xyz, aim_at, shoot, equip_item.");
+        throw ToolArgs::Error("Unknown sequence step type: '" + s_Type + "'. Supported: key, mousemove, mousebutton, mousewheel, wait, walk_to, walk_xyz, aim_at, shoot, equip_item, pickup, take_disguise, drag_body, dump_body.");
     }
 
     ZActor* FindActorById(const uint64_t p_Id) {
@@ -735,6 +821,7 @@ namespace {
         Pathfinding::StealthOptions s_Options;
         s_Options.m_Enabled = p_Step.m_UsePathfinding && p_Step.m_Stealth;
         s_Options.m_AvoidTrespass = p_Step.m_UsePathfinding && p_Step.m_AvoidTrespass;
+        s_Options.m_LineOfSight = p_Step.m_LineOfSight;
         s_Options.m_OutfitKey = p_OutfitKey;
         s_Options.m_ExposureScale = 1.0f;
         return s_Options;
@@ -745,6 +832,9 @@ namespace {
         nlohmann::json s_Json = {
             { "enabled", p_Enabled },
             { "avoid_trespass", p_AvoidTrespass },
+            { "line_of_sight", s_Report.m_LineOfSight },
+            { "los_raycasts", s_Report.m_LosRaycasts },
+            { "los_blocked", s_Report.m_LosBlocked },
             { "risk_level", s_Report.m_RiskLevel },
             { "exposed_waypoints", s_Report.m_ExposedWaypoints },
             { "exposure_score", s_Report.m_ExposureScore },
@@ -767,6 +857,10 @@ namespace {
         }
         return s_Json;
     }
+
+    // Helpers defined with the interaction steps below; used by TickWalk as well.
+    bool IsPlayerCrouched();
+    float Distance3DF(const SVector3& p_A, const SVector3& p_B);
 
     TickResult TickWalk(Step& p_Step, StepState& p_State, const uint64_t p_Now) {
         if (p_State.m_Stage == 0) {
@@ -1037,6 +1131,10 @@ namespace {
                 s_Done["path_waypoint_index"] = static_cast<int>(p_State.m_PathIndex);
                 s_Done["path_plan_ms"] = p_State.m_PathGenerationMs;
                 s_Done["stealth"] = StealthReportJson(p_State, p_Step.m_Stealth, p_Step.m_AvoidTrespass);
+                s_Done["door_attempts"] = p_State.m_DoorTries;
+                if (p_Step.m_Crouch) {
+                    s_Done["crouched"] = p_State.m_CrouchActive || IsPlayerCrouched();
+                }
                 // If the requested spot is not on the walkable floor (e.g. an item on a counter/
                 // table/plank, or inside an obstacle), the path ends at the nearest reachable node.
                 s_Done["snapped_to_node"] = s_Snapped;
@@ -1067,6 +1165,55 @@ namespace {
             return Running();
         }
         p_State.m_ForegroundFails = 0;
+
+        // Crouch option: toggle crouch (C) at the start of the walk. Verified by a before/after
+        // camera-height delta (the camera is collision-aware, so the absolute height is not a
+        // reliable crouch indicator near walls/crates). If pressing C raised the camera, the
+        // player was already crouched - press C again so the walk ends crouched.
+        if (p_State.m_CrouchInitDone == 0) {
+            p_State.m_CrouchInitDone = 1;
+            if (p_Step.m_Crouch) {
+                CameraView s_CamCrouch;
+                p_State.m_CrouchHeightBefore = GetCameraView(s_CamCrouch) ? (s_CamCrouch.Position.z - s_Position.z) : 0.0f;
+                InputTools::InjectKeyTap("c", 100, true);
+                p_State.m_CrouchInitDone = 2;
+                p_State.m_CrouchAt = p_Now;
+                p_State.m_AnchorPos = s_Position;
+                p_State.m_AnchorAt = p_Now;
+                p_State.m_NextStuckCheck = p_Now + 900;
+                return Running();
+            }
+        }
+        else if (p_State.m_CrouchInitDone == 2) {
+            if (p_Now - p_State.m_CrouchAt < 420) {
+                return Running();
+            }
+            CameraView s_CamCrouch;
+            const float s_Height = GetCameraView(s_CamCrouch) ? (s_CamCrouch.Position.z - s_Position.z) : 0.0f;
+            if (s_Height - p_State.m_CrouchHeightBefore > 0.10f) {
+                InputTools::InjectKeyTap("c", 100, true);
+                p_State.m_CrouchInitDone = 3;
+                p_State.m_CrouchAt = p_Now;
+                return Running();
+            }
+            p_State.m_CrouchActive = true;
+            p_State.m_CrouchInitDone = 1;
+            p_State.m_AnchorPos = s_Position;
+            p_State.m_AnchorAt = p_Now;
+            p_State.m_NextStuckCheck = p_Now + 900;
+            return Running();
+        }
+        else if (p_State.m_CrouchInitDone == 3) {
+            if (p_Now - p_State.m_CrouchAt < 420) {
+                return Running();
+            }
+            p_State.m_CrouchActive = true;
+            p_State.m_CrouchInitDone = 1;
+            p_State.m_AnchorPos = s_Position;
+            p_State.m_AnchorAt = p_Now;
+            p_State.m_NextStuckCheck = p_Now + 900;
+            return Running();
+        }
 
         if (p_State.m_UnstickFrames > 0) {
             --p_State.m_UnstickFrames;
@@ -1119,6 +1266,46 @@ namespace {
                 p_State.m_NextStuckCheck = p_Now + 900;
                 p_State.m_BestDist = 1e9f;
                 p_State.m_BestAt = p_Now;
+                return Running();
+            }
+        }
+
+        // Door assist: when blocked near a door, turn toward it, press E (Open), then re-plan.
+        if (p_Step.m_UsePathfinding && p_State.m_DoorPhase != 0) {
+            ReleaseMoveKeys(p_State);
+            if (p_State.m_DoorPhase == 1) {
+                // Aim at the door action point until the camera is on it (or a generous cap).
+                const AimStepResult s_DoorAim = AimControllerTick(p_State, p_State.m_DoorPoint, 3.0f, p_Now);
+                if (s_DoorAim.m_Done || (p_Now - p_State.m_DoorAt) >= 2500) {
+                    p_State.m_DoorPhase = 3;
+                    p_State.m_DoorAt = p_Now;
+                }
+                return Running();
+            }
+            if (p_State.m_DoorPhase == 3) {
+                // Let the HUD prompt focus settle on the door before pressing E, otherwise the
+                // press can be swallowed (seen in-game: [E] OPEN appears a few frames later).
+                if (p_Now - p_State.m_DoorAt < 320) {
+                    return Running();
+                }
+                InputTools::InjectKeyTap("e", 160, true);
+                p_State.m_DoorPhase = 2;
+                p_State.m_DoorAt = p_Now + 950;
+                return Running();
+            }
+            if (p_State.m_DoorPhase == 2) {
+                if (p_Now < p_State.m_DoorAt) {
+                    return Running();
+                }
+                p_State.m_DoorPhase = 0;
+                p_State.m_PathReady = false; // re-plan from the door
+                p_State.m_AnchorPos = s_Position;
+                p_State.m_AnchorAt = p_Now;
+                p_State.m_NextStuckCheck = p_Now + 1200;
+                p_State.m_BestDist = 1e9f;
+                p_State.m_BestAt = p_Now;
+                p_State.m_BestPathIndex = -1;
+                p_State.m_ApproachAt = 0;
                 return Running();
             }
         }
@@ -1176,6 +1363,44 @@ namespace {
                 s_Stuck = true;
             }
             if (s_Stuck) {
+                // Doors in pathfinding: if we are blocked and an opendoor action is close by,
+                // turn to it, press E once, then re-plan from the same spot.
+                if (p_Step.m_OpenDoors && p_State.m_DoorTries < 5) {
+                    const std::vector<GameplayTools::DoorActionInfo> s_Doors = GameplayTools::GetDoorActions();
+                    const GameplayTools::DoorActionInfo* s_BestDoor = nullptr;
+                    float s_BestDoorDist = 3.3f;
+                    for (const auto& s_Door : s_Doors) {
+                        const SVector3 s_DoorPos(s_Door.m_X, s_Door.m_Y, s_Door.m_Z);
+                        // Skip a door we just tried: if we are still blocked there, the door is
+                        // probably already OPEN and something else (the leaf, the body, an NPC)
+                        // blocks us - pressing E again would close it. Let the unstick logic work.
+                        if (p_State.m_HasLastDoor && p_Now < p_State.m_DoorCooldownUntil && Distance3DF(s_DoorPos, p_State.m_LastDoorPoint) < 0.9f) {
+                            continue;
+                        }
+                        const float s_DoorDist = Distance3DF(s_DoorPos, s_Position);
+                        if (s_DoorDist < s_BestDoorDist && std::fabs(s_Door.m_Z - s_Position.z) < 2.2f) {
+                            s_BestDoorDist = s_DoorDist;
+                            s_BestDoor = &s_Door;
+                        }
+                    }
+                    if (s_BestDoor != nullptr) {
+                        ++p_State.m_DoorTries;
+                        p_State.m_DoorAttempted = true;
+                        p_State.m_DoorPoint = SVector3(s_BestDoor->m_X, s_BestDoor->m_Y, s_BestDoor->m_Z);
+                        p_State.m_LastDoorPoint = p_State.m_DoorPoint;
+                        p_State.m_HasLastDoor = true;
+                        p_State.m_DoorCooldownUntil = p_Now + 5000;
+                        p_State.m_DoorPhase = 1;
+                        p_State.m_DoorAt = p_Now;
+                        ReleaseMoveKeys(p_State);
+                        p_State.m_AnchorPos = s_Position;
+                        p_State.m_AnchorAt = p_Now;
+                        p_State.m_NextStuckCheck = p_Now + 1200;
+                        p_State.m_BestDist = 1e9f;
+                        p_State.m_BestAt = p_Now;
+                        return Running();
+                    }
+                }
                 ++p_State.m_StuckTries;
                 if (p_Step.m_TeleportIfStuck && p_State.m_StuckTries >= 3) {
                     ReleaseMoveKeys(p_State);
@@ -1194,14 +1419,19 @@ namespace {
                     const std::string s_At = "(" + std::to_string(s_Position.x) + ", " + std::to_string(s_Position.y) + ", " + std::to_string(s_Position.z) + ")";
                     if (p_Step.m_UsePathfinding && !p_State.m_PathPoints.empty()) {
                         const SVector3& s_Waypoint = p_State.m_PathPoints[p_State.m_PathIndex];
-                        return Fail(
+                        std::string s_Message =
                             "Stuck at " + s_At + " while pathfinding near waypoint " + std::to_string(p_State.m_PathIndex + 1) + "/" +
                             std::to_string(p_State.m_PathPoints.size()) + " at (" + std::to_string(s_Waypoint.x) + ", " +
                             std::to_string(s_Waypoint.y) + ", " + std::to_string(s_Waypoint.z) + ") toward (" + std::to_string(p_Step.m_Tx) + ", " +
                             std::to_string(p_Step.m_Ty) + ", " + std::to_string(p_Step.m_Tz) + "). Backing up and sidestepping was tried " +
-                            std::to_string(p_State.m_StuckTries) + " times. A dynamic obstacle (NPC, closed door, car) or an unreachable spot is blocking the way. "
-                            "Take a screenshot/get_player, wait or move aside, and pick a target on the open floor near the destination (elevated items on counters/tables are reached from the nearest walkable node)."
-                        );
+                            std::to_string(p_State.m_StuckTries) + " times. A dynamic obstacle (NPC, closed door, car) or an unreachable spot is blocking the way.";
+                        if (p_State.m_DoorAttempted) {
+                            s_Message += " A door was nearby and E was pressed " + std::to_string(p_State.m_DoorTries) +
+                                " time(s) toward (" + std::to_string(p_State.m_DoorPoint.x) + ", " + std::to_string(p_State.m_DoorPoint.y) + ", " +
+                                std::to_string(p_State.m_DoorPoint.z) + ") without getting through - it is probably LOCKED. If the prompt shows Unlock: press G (item panel), select the lockpick and press Enter to use it (or find the key), or route around the door.";
+                        }
+                        s_Message += " Take a screenshot/get_player, wait or move aside, and pick a target on the open floor near the destination (elevated items on counters/tables are reached from the nearest walkable node).";
+                        return Fail(s_Message);
                     }
                     return Fail(
                         "Stuck at " + s_At + " while walking straight toward (" + std::to_string(p_Step.m_Tx) + ", " +
@@ -1271,6 +1501,460 @@ namespace {
             { "pitch_error_deg", s_Aim.m_PitchError },
             { "tolerance_deg", p_Step.m_ToleranceDeg }
         });
+    }
+
+    // -------------------------------------------------------------------------
+    // Interaction steps: pickup / take_disguise / drag_body / dump_body
+    // -------------------------------------------------------------------------
+    // These steps aim the camera smoothly at the target (reusing the aim controller),
+    // tap the context key (F pickup, T take disguise, B drag body, E dump), then verify
+    // the result from live game state (item owner, player outfit key, actor flags).
+
+    // Crouch detection: the third-person camera orbits the hero's head, so its height above
+    // the player's feet is ~2.09 m when standing and looking horizontally, growing by
+    // ~1.64 * sin(down-pitch). Crouching lowers it by ~0.30 m. (Measured in-game on 3.300.1.0:
+    // standing 2.086 horizontal / 3.633 at -70 deg; crouched 1.781 / 3.328.)
+    float ExpectedStandingCamHeight(const float p_PitchDeg) {
+        const float s_Sin = std::sin(-p_PitchDeg * c_Deg2Rad);
+        return 2.086f + 1.64f * ClampF(s_Sin, -0.2f, 1.0f);
+    }
+
+    bool IsPlayerCrouched() {
+        ZSpatialEntity* s_Spatial = nullptr;
+        SVector3 s_Pos{};
+        if (!GetPlayerSpatial(s_Spatial, s_Pos)) {
+            return false;
+        }
+        CameraView s_Cam;
+        if (!GetCameraView(s_Cam)) {
+            return false;
+        }
+        const float s_Height = s_Cam.Position.z - s_Pos.z;
+        const float s_StandingHeight = ExpectedStandingCamHeight(s_Cam.PitchDeg);
+        return (s_StandingHeight - s_Height) > 0.15f;
+    }
+
+    bool CheckForegroundForStep(StepState& p_State, const std::string& p_What, TickResult& p_Out) {
+        if (!InputTools::EnsureForeground(true)) {
+            if (!InputTools::StealFocusEnabled()) {
+                p_Out = Fail("The HITMAN window is not in the foreground, so " + p_What + " input cannot be injected. Call focus_game to bring the game to the front (if that is okay for the user), focus the game window yourself, or set steal_focus = true in hitmanmcp.ini.");
+                return false;
+            }
+            if (++p_State.m_ForegroundFails > 60) {
+                p_Out = Fail("The game window could not be brought to the foreground; cannot inject " + p_What + " input. Click the game window once or call focus_game.");
+                return false;
+            }
+            p_Out = Running();
+            return false;
+        }
+        p_State.m_ForegroundFails = 0;
+        return true;
+    }
+
+    ZActor* ResolveActorSpec(const Step& p_Step) {
+        if (!p_Step.m_InteractId.empty()) {
+            return FindActorById(std::strtoull(p_Step.m_InteractId.c_str(), nullptr, 10));
+        }
+        return FindActorByName(p_Step.m_InteractQuery);
+    }
+
+    std::string ActorDisplayName(ZActor* p_Actor) {
+        const ZString s_Primary = p_Actor->GetActorName();
+        std::string s_Name(s_Primary.c_str(), s_Primary.size());
+        if (s_Name.empty()) {
+            s_Name = std::string(p_Actor->m_sActorName.c_str(), p_Actor->m_sActorName.size());
+        }
+        if (s_Name.empty()) {
+            s_Name = "actor";
+        }
+        return s_Name;
+    }
+
+    bool GetActorWorldPoint(ZActor* p_Actor, SVector3& p_Point) {
+        if (!p_Actor) {
+            return false;
+        }
+        ZEntityRef s_Ref;
+        p_Actor->GetID(s_Ref);
+        ZSpatialEntity* s_Spatial = s_Ref ? s_Ref.QueryInterface<ZSpatialEntity>() : nullptr;
+        if (!s_Spatial) {
+            return false;
+        }
+        const SMatrix s_Matrix = s_Spatial->GetObjectToWorldMatrix();
+        p_Point = SVector3(s_Matrix.Trans.x, s_Matrix.Trans.y, s_Matrix.Trans.z);
+        return true;
+    }
+
+    float Distance3DF(const SVector3& p_A, const SVector3& p_B) {
+        return std::sqrt((p_A.x - p_B.x) * (p_A.x - p_B.x) + (p_A.y - p_B.y) * (p_A.y - p_B.y) + (p_A.z - p_B.z) * (p_A.z - p_B.z));
+    }
+
+    std::string FormatVec(const SVector3& p_V) {
+        return "(" + std::to_string(p_V.x) + ", " + std::to_string(p_V.y) + ", " + std::to_string(p_V.z) + ")";
+    }
+
+    TickResult TickPickUp(Step& p_Step, StepState& p_State, const uint64_t p_Now) {
+        if (p_State.m_Stage == 0) {
+            p_State.m_Stage = 1;
+            p_State.m_DeadlineAt = p_Now + static_cast<uint64_t>(p_Step.m_TimeoutMs);
+            p_State.m_InteractPhase = 0;
+            p_State.m_InteractTries = 0;
+        }
+        if (IsPaused()) {
+            return Fail("The game is paused; unpause it with set_paused(false) before picking up items.");
+        }
+        const GameplayTools::ItemTargetInfo s_Target = GameplayTools::FindItemTarget(p_Step.m_InteractId, p_Step.m_InteractQuery, true);
+        if (!s_Target.m_Found) {
+            if (p_State.m_InteractTries > 0) {
+                // We pressed F at least once and the item is no longer in the world: treat as picked up.
+                nlohmann::json s_Done = {
+                    { "picked", true },
+                    { "verified", "item_no_longer_in_world" },
+                    { "tries", p_State.m_InteractTries },
+                    { "held_item", GameplayTools::GetHeldItemJson() }
+                };
+                return Done(s_Done);
+            }
+            return Fail(s_Target.m_Error);
+        }
+        nlohmann::json s_ItemJson = {
+            { "id", std::to_string(s_Target.m_EntityId) },
+            { "title", s_Target.m_Title },
+            { "item_id", s_Target.m_ItemId },
+            { "illegal", s_Target.m_Illegal },
+            { "firearm", s_Target.m_Firearm }
+        };
+        if (s_Target.m_Owned) {
+            return Done({
+                { "picked", true },
+                { "already_owned", p_State.m_InteractTries == 0 },
+                { "item", s_ItemJson },
+                { "tries", p_State.m_InteractTries },
+                { "held_item", GameplayTools::GetHeldItemJson() }
+            });
+        }
+        if (!s_Target.m_HasPosition) {
+            return Fail("Item '" + s_Target.m_Title + "' has no world position (is it inside a container or another inventory?).");
+        }
+        ZSpatialEntity* s_Spatial = nullptr;
+        SVector3 s_PlayerPos{};
+        if (!GetPlayerSpatial(s_Spatial, s_PlayerPos)) {
+            return Fail("No local player is available right now.");
+        }
+        const SVector3 s_ItemPos(s_Target.m_X, s_Target.m_Y, s_Target.m_Z);
+        const float s_Dist = Distance3DF(s_ItemPos, s_PlayerPos);
+        if (s_Dist > p_Step.m_Reach) {
+            return Fail(
+                "Item '" + s_Target.m_Title + "' is " + std::to_string(s_Dist) + " m away (reach " + std::to_string(p_Step.m_Reach) +
+                " m). Walk closer with walk_to_xyz to the item's position " + FormatVec(s_ItemPos) + " and call pick_up_item again (or call pick_up_item with walk=true)."
+            );
+        }
+        TickResult s_Fg;
+        if (!CheckForegroundForStep(p_State, "pickup", s_Fg)) {
+            return s_Fg;
+        }
+        if (p_State.m_InteractPhase == 0) {
+            SVector3 s_Aim = s_ItemPos;
+            if (p_State.m_InteractTries % 3 == 1) {
+                s_Aim.z += 0.06f;
+            }
+            else if (p_State.m_InteractTries % 3 == 2) {
+                s_Aim.z -= 0.06f;
+            }
+            const AimStepResult s_AimResult = AimControllerTick(p_State, s_Aim, 1.5f, p_Now);
+            if (s_AimResult.m_Failed) {
+                return Fail(s_AimResult.m_Error);
+            }
+            if (s_AimResult.m_Done) {
+                InputTools::InjectKeyTap("f", 90, true);
+                p_State.m_InteractPhase = 1;
+                p_State.m_InteractAt = p_Now;
+            }
+            return Running();
+        }
+        if (p_Now - p_State.m_InteractAt < 550) {
+            return Running();
+        }
+        ++p_State.m_InteractTries;
+        if (p_State.m_InteractTries >= p_Step.m_MaxTries) {
+            return Fail(
+                "Pressed F " + std::to_string(p_State.m_InteractTries) + " times while looking at '" + s_Target.m_Title + "' (" +
+                std::to_string(s_Dist) + " m away) but the item was not picked up. The item may be out of reach or not pickable right now. "
+                "Check get_interaction_prompt / screenshot, walk a little closer with walk_to_xyz, and try again."
+            );
+        }
+        p_State.m_InteractPhase = 0;
+        return Running();
+    }
+
+    TickResult TickTakeDisguise(Step& p_Step, StepState& p_State, const uint64_t p_Now) {
+        if (p_State.m_Stage == 0) {
+            p_State.m_Stage = 1;
+            p_State.m_DeadlineAt = p_Now + static_cast<uint64_t>(p_Step.m_TimeoutMs);
+            p_State.m_InteractPhase = 0;
+            p_State.m_InteractTries = 0;
+            p_State.m_OutfitBefore = GameplayTools::GetPlayerOutfitKey();
+        }
+        if (IsPaused()) {
+            return Fail("The game is paused; unpause it with set_paused(false) before taking a disguise.");
+        }
+        ZActor* s_Actor = ResolveActorSpec(p_Step);
+        if (!s_Actor) {
+            return Fail("Target actor was not found (it may have despawned). Re-query with get_actors / find_subdue_targets.");
+        }
+        const std::string s_NowOutfit = GameplayTools::GetPlayerOutfitKey();
+        if (!s_NowOutfit.empty() && s_NowOutfit != p_State.m_OutfitBefore) {
+            return Done({
+                { "changed", true },
+                { "from_outfit_key", p_State.m_OutfitBefore },
+                { "outfit_key", s_NowOutfit },
+                { "outfit", GameplayTools::GetPlayerOutfitJson() },
+                { "actor_name", ActorDisplayName(s_Actor) },
+                { "tries", p_State.m_InteractTries + 1 }
+            });
+        }
+        if (s_Actor->IsAlive() && !s_Actor->IsPacified()) {
+            return Fail(
+                "Actor '" + ActorDisplayName(s_Actor) + "' is still conscious. Subdue or eliminate them first (subdue_actor / shoot), then call take_disguise; or use set_disguise (shortcut)."
+            );
+        }
+        if (s_Actor->m_bBlockDisguisePickup || s_Actor->m_bNude) {
+            return Fail("Actor '" + ActorDisplayName(s_Actor) + "' has no disguise left to take (already taken or blocked).");
+        }
+        SVector3 s_ActorPos{};
+        if (!GetActorWorldPoint(s_Actor, s_ActorPos)) {
+            return Fail("Target actor has no spatial position.");
+        }
+        ZSpatialEntity* s_Spatial = nullptr;
+        SVector3 s_PlayerPos{};
+        if (!GetPlayerSpatial(s_Spatial, s_PlayerPos)) {
+            return Fail("No local player is available right now.");
+        }
+        const float s_Dist = Distance3DF(s_ActorPos, s_PlayerPos);
+        if (s_Dist < 0.45f) {
+            return Fail(
+                "You are standing on top of '" + ActorDisplayName(s_Actor) + "', so the camera cannot aim down at the body. Step back about 1.2 m (walk_to_xyz to a nearby open spot) and call take_disguise again."
+            );
+        }
+        if (s_Dist > p_Step.m_Reach) {
+            return Fail(
+                "Actor '" + ActorDisplayName(s_Actor) + "' is " + std::to_string(s_Dist) + " m away (reach " + std::to_string(p_Step.m_Reach) +
+                " m). Walk closer with walk_to_xyz to " + FormatVec(s_ActorPos) + " and call take_disguise again (or call take_disguise with walk=true)."
+            );
+        }
+        TickResult s_Fg;
+        if (!CheckForegroundForStep(p_State, "take_disguise", s_Fg)) {
+            return s_Fg;
+        }
+        if (p_State.m_InteractPhase == 0) {
+            const SVector3 s_Aim(s_ActorPos.x, s_ActorPos.y, s_ActorPos.z - 0.42f - 0.04f * static_cast<float>(p_State.m_InteractTries % 3));
+            const AimStepResult s_AimResult = AimControllerTick(p_State, s_Aim, 3.0f, p_Now);
+            if (s_AimResult.m_Failed) {
+                return Fail(s_AimResult.m_Error);
+            }
+            if (s_AimResult.m_Done) {
+                InputTools::InjectKeyTap("t", 120, true);
+                p_State.m_InteractPhase = 1;
+                p_State.m_InteractAt = p_Now;
+            }
+            return Running();
+        }
+        if (p_Now - p_State.m_InteractAt < 1100) {
+            return Running();
+        }
+        ++p_State.m_InteractTries;
+        if (p_State.m_InteractTries >= p_Step.m_MaxTries) {
+            return Fail(
+                "Pressed T " + std::to_string(p_State.m_InteractTries) + " times while looking at the body of '" + ActorDisplayName(s_Actor) +
+                "' but the outfit did not change. Stand within ~2 m, aim at the body (the [T] DISGUISE prompt must show), make sure you are not being arrested/restrained, or the body may have no disguise left. Check get_interaction_prompt / screenshot."
+            );
+        }
+        p_State.m_InteractPhase = 0;
+        return Running();
+    }
+
+    TickResult TickDragBody(Step& p_Step, StepState& p_State, const uint64_t p_Now) {
+        if (p_State.m_Stage == 0) {
+            p_State.m_Stage = 1;
+            p_State.m_DeadlineAt = p_Now + static_cast<uint64_t>(p_Step.m_TimeoutMs);
+            p_State.m_InteractPhase = 0;
+            p_State.m_InteractTries = 0;
+        }
+        if (IsPaused()) {
+            return Fail("The game is paused; unpause it with set_paused(false) before dragging a body.");
+        }
+        ZActor* s_Actor = ResolveActorSpec(p_Step);
+        if (!s_Actor) {
+            return Fail("Target actor was not found (it may have despawned). Re-query with get_actors.");
+        }
+        if (s_Actor->m_bBodyHidden) {
+            return Fail("Actor '" + ActorDisplayName(s_Actor) + "' is already hidden; there is no body to drag.");
+        }
+        if (s_Actor->m_bIsBeingDragged) {
+            return Done({ { "dragging", true }, { "already_dragging", true }, { "actor_name", ActorDisplayName(s_Actor) } });
+        }
+        if (s_Actor->IsAlive() && !s_Actor->IsPacified()) {
+            return Fail("Actor '" + ActorDisplayName(s_Actor) + "' is still conscious; subdue or eliminate them first.");
+        }
+        SVector3 s_ActorPos{};
+        if (!GetActorWorldPoint(s_Actor, s_ActorPos)) {
+            return Fail("Target actor has no spatial position.");
+        }
+        ZSpatialEntity* s_Spatial = nullptr;
+        SVector3 s_PlayerPos{};
+        if (!GetPlayerSpatial(s_Spatial, s_PlayerPos)) {
+            return Fail("No local player is available right now.");
+        }
+        const float s_Dist = Distance3DF(s_ActorPos, s_PlayerPos);
+        if (s_Dist < 0.45f) {
+            return Fail(
+                "You are standing on top of the body of '" + ActorDisplayName(s_Actor) + "', so the camera cannot aim down at it. Step back about 1.2 m (walk_to_xyz to a nearby open spot) and call drag_body again."
+            );
+        }
+        if (s_Dist > p_Step.m_Reach) {
+            return Fail(
+                "Body of '" + ActorDisplayName(s_Actor) + "' is " + std::to_string(s_Dist) + " m away (reach " + std::to_string(p_Step.m_Reach) +
+                " m). Walk closer with walk_to_xyz to " + FormatVec(s_ActorPos) + " and call drag_body again."
+            );
+        }
+        TickResult s_Fg;
+        if (!CheckForegroundForStep(p_State, "drag_body", s_Fg)) {
+            return s_Fg;
+        }
+        if (p_State.m_InteractPhase == 0) {
+            const SVector3 s_Aim(s_ActorPos.x, s_ActorPos.y, s_ActorPos.z - 0.42f - 0.04f * static_cast<float>(p_State.m_InteractTries % 3));
+            const AimStepResult s_AimResult = AimControllerTick(p_State, s_Aim, 3.0f, p_Now);
+            if (s_AimResult.m_Failed) {
+                return Fail(s_AimResult.m_Error);
+            }
+            if (s_AimResult.m_Done) {
+                InputTools::InjectKeyTap("b", 120, true);
+                p_State.m_InteractPhase = 1;
+                p_State.m_InteractAt = p_Now;
+            }
+            return Running();
+        }
+        // The game needs a moment to attach the body (the [B] DRAG prompt turns into
+        // [B] DROP). Wait long enough before deciding to retry: pressing B again while the
+        // drag is already starting would DROP the body again.
+        if (p_Now - p_State.m_InteractAt < 1500) {
+            if (s_Actor->m_bIsBeingDragged) {
+                return Done({ { "dragging", true }, { "actor_name", ActorDisplayName(s_Actor) }, { "tries", p_State.m_InteractTries + 1 } });
+            }
+            return Running();
+        }
+        if (s_Actor->m_bIsBeingDragged) {
+            return Done({ { "dragging", true }, { "actor_name", ActorDisplayName(s_Actor) }, { "tries", p_State.m_InteractTries + 1 } });
+        }
+        ++p_State.m_InteractTries;
+        if (p_State.m_InteractTries >= p_Step.m_MaxTries) {
+            return Fail(
+                "Pressed B " + std::to_string(p_State.m_InteractTries) + " times while looking at the body of '" + ActorDisplayName(s_Actor) +
+                "' but the drag did not start. Stand within ~2 m, look at the body ([B] DRAG prompt), and make sure you are not already dragging another body (press B to drop it) or being arrested. Check get_interaction_prompt / screenshot."
+            );
+        }
+        p_State.m_InteractPhase = 0;
+        return Running();
+    }
+
+    TickResult TickDumpBody(Step& p_Step, StepState& p_State, const uint64_t p_Now) {
+        if (p_State.m_Stage == 0) {
+            p_State.m_Stage = 1;
+            p_State.m_DeadlineAt = p_Now + static_cast<uint64_t>(p_Step.m_TimeoutMs);
+            p_State.m_InteractPhase = 0;
+            p_State.m_InteractTries = 0;
+        }
+        if (IsPaused()) {
+            return Fail("The game is paused; unpause it with set_paused(false) before dumping a body.");
+        }
+        ZActor* s_Actor = ResolveActorSpec(p_Step);
+        if (!s_Actor) {
+            if (p_State.m_InteractPhase == 2 || p_State.m_InteractTries > 0) {
+                return Done({ { "hidden", true }, { "verified", "actor_removed" }, { "tries", p_State.m_InteractTries } });
+            }
+            return Fail("Target actor was not found (it may have despawned).");
+        }
+        if (s_Actor->m_bBodyHidden) {
+            return Done({ { "hidden", true }, { "already_hidden", p_State.m_InteractTries == 0 && p_State.m_InteractPhase == 0 }, { "actor_name", ActorDisplayName(s_Actor) } });
+        }
+        if (p_State.m_InteractPhase == 0 && !s_Actor->m_bIsBeingDragged && !s_Actor->m_bIsBeingDumped) {
+            if (p_State.m_InteractTries == 0) {
+                return Fail(
+                    "Actor '" + ActorDisplayName(s_Actor) + "' is not being dragged, so there is nothing to dump at the container. Run drag_body (or hide_body, which walks to the body, drags it and dumps it) first."
+                );
+            }
+            return Fail(
+                "Lost the drag on '" + ActorDisplayName(s_Actor) + "' before the body was dumped (the dump animation was probably cancelled because G was not held long enough, or the body was dropped). Press B near the body to drag it again, then call dump_body again."
+            );
+        }
+        const SVector3 s_DumpPos(p_Step.m_Tx, p_Step.m_Ty, p_Step.m_Tz);
+        ZSpatialEntity* s_Spatial = nullptr;
+        SVector3 s_PlayerPos{};
+        if (!GetPlayerSpatial(s_Spatial, s_PlayerPos)) {
+            return Fail("No local player is available right now.");
+        }
+        const float s_Dist = Distance3DF(s_DumpPos, s_PlayerPos);
+        if (s_Dist > p_Step.m_Reach) {
+            return Fail(
+                "Dump spot is " + std::to_string(s_Dist) + " m away (reach " + std::to_string(p_Step.m_Reach) +
+                " m). Keep dragging the body closer with walk_to_xyz to " + FormatVec(s_DumpPos) + " and call dump_body again."
+            );
+        }
+        TickResult s_Fg;
+        if (!CheckForegroundForStep(p_State, "dump_body", s_Fg)) {
+            return s_Fg;
+        }
+        if (p_State.m_InteractPhase == 0) {
+            // Aim at the container / closet FACE (~0.9 m above the dump marker); aiming at the
+            // marker itself points the camera at the floor and the game does not focus the dump.
+            const SVector3 s_Aim(s_DumpPos.x, s_DumpPos.y, s_DumpPos.z + 0.90f + 0.12f * static_cast<float>(p_State.m_InteractTries % 3));
+            const AimStepResult s_AimResult = AimControllerTick(p_State, s_Aim, 4.0f, p_Now);
+            if (s_AimResult.m_Failed) {
+                return Fail(s_AimResult.m_Error);
+            }
+            if (s_AimResult.m_Done) {
+                // The in-game dump prompt is [G] DUMP and it is a HOLD: a quick tap does
+                // nothing and releasing too early cancels the dump animation (losing the
+                // drag). Hold G long enough for the whole dump (~1.8 s).
+                InputTools::InjectKeyTap("g", 1800, true);
+                p_State.m_InteractPhase = 2;
+                p_State.m_InteractAt = p_Now;
+            }
+            return Running();
+        }
+        // The dump animation (pick the body up, put it into the container) plays for several
+        // seconds after G is released. Poll m_bBodyHidden up to 5 s first.
+        if (p_Now - p_State.m_InteractAt < 5000) {
+            if (s_Actor->m_bBodyHidden) {
+                return Done({ { "hidden", true }, { "verified", "m_bBodyHidden" }, { "actor_name", ActorDisplayName(s_Actor) }, { "tries", p_State.m_InteractTries + 1 } });
+            }
+            return Running();
+        }
+        if (s_Actor->m_bBodyHidden) {
+            return Done({ { "hidden", true }, { "verified", "m_bBodyHidden" }, { "actor_name", ActorDisplayName(s_Actor) }, { "tries", p_State.m_InteractTries + 1 } });
+        }
+        // Observed on 3.300.1.0: after a closet dump the body is gone from the world, but the
+        // actor's m_bBodyHidden flag is not raised. If the drag ended while/after we held G,
+        // the dump consumed the body -> treat it as hidden.
+        if (!s_Actor->m_bIsBeingDragged && !s_Actor->m_bIsBeingDumped) {
+            return Done({
+                { "hidden", true },
+                { "verified", "drag_ended_after_dump_hold" },
+                { "m_bBodyHidden", false },
+                { "actor_name", ActorDisplayName(s_Actor) },
+                { "tries", p_State.m_InteractTries + 1 }
+            });
+        }
+        // Still dragging the body: the G hold did not trigger the dump (focus was elsewhere).
+        ++p_State.m_InteractTries;
+        if (p_State.m_InteractTries >= p_Step.m_MaxTries) {
+            return Fail(
+                "Pressed G " + std::to_string(p_State.m_InteractTries) + " times at the dump spot " + FormatVec(s_DumpPos) +
+                " while still dragging '" + ActorDisplayName(s_Actor) + "' - the dump did not start. Stand close, look at the container until the [G] DUMP prompt shows and HOLD G (~1.8 s) until the dump animation plays. Check get_interaction_prompt / screenshot."
+            );
+        }
+        p_State.m_InteractPhase = 0;
+        return Running();
     }
 
     std::string ToLowerCopyA(std::string p_Value) {
@@ -1917,6 +2601,10 @@ namespace Automation {
             case StepType::AimAt: s_Result = TickAim(s_Step, s_State, p_NowMs); break;
             case StepType::Shoot: s_Result = TickShoot(s_Step, s_State, p_NowMs); break;
             case StepType::EquipItem: s_Result = TickEquipItem(s_Step, s_State, p_NowMs); break;
+            case StepType::PickUp: s_Result = TickPickUp(s_Step, s_State, p_NowMs); break;
+            case StepType::TakeDisguise: s_Result = TickTakeDisguise(s_Step, s_State, p_NowMs); break;
+            case StepType::DragBody: s_Result = TickDragBody(s_Step, s_State, p_NowMs); break;
+            case StepType::DumpBody: s_Result = TickDumpBody(s_Step, s_State, p_NowMs); break;
             default: s_Result = TickSimpleStep(s_Step, s_State, p_NowMs); break;
         }
 
@@ -1980,6 +2668,7 @@ namespace Automation {
             Pathfinding::StealthOptions s_Options;
             s_Options.m_Enabled = s_Stealth;
             s_Options.m_AvoidTrespass = s_AvoidTrespass;
+            s_Options.m_LineOfSight = ToolArgs::Bool(p_Arguments, "line_of_sight", false, true);
             s_Options.m_OutfitKey = GameplayTools::GetPlayerOutfitKey();
             s_Options.m_ExposureScale = 1.0f;
             Pathfinding::StealthReport s_Report;
@@ -1988,6 +2677,9 @@ namespace Automation {
             nlohmann::json s_StealthJson = {
                 { "enabled", s_Stealth },
                 { "avoid_trespass", s_AvoidTrespass },
+                { "line_of_sight", s_Report.m_LineOfSight },
+                { "los_raycasts", s_Report.m_LosRaycasts },
+                { "los_blocked", s_Report.m_LosBlocked },
                 { "risk_level", s_Report.m_RiskLevel },
                 { "exposed_waypoints", s_Report.m_ExposedWaypoints },
                 { "exposure_score", s_Report.m_ExposureScore },
@@ -2036,8 +2728,248 @@ namespace Automation {
                 s_Out["ends_at_requested_xy"] = s_ToLast <= 0.25f;
                 s_Out["last_point_distance_to_target_xy"] = s_ToLast;
                 s_Out["waypoints"] = std::move(s_Waypoints);
+
+                // Doors near the route: opendoor actions within ~1.8 m of the polyline.
+                nlohmann::json s_DoorsOnRoute = nlohmann::json::array();
+                for (const auto& s_Door : GameplayTools::GetDoorActions()) {
+                    const SVector3 s_DoorPos(s_Door.m_X, s_Door.m_Y, s_Door.m_Z);
+                    float s_BestSegDist = 1e9f;
+                    SVector3 s_PrevPt = s_From;
+                    for (const auto& s_Point : s_Points) {
+                        if (std::fabs(s_Point.z - s_DoorPos.z) <= 2.0f && std::fabs(s_PrevPt.z - s_DoorPos.z) <= 2.0f) {
+                            const float s_Vx = s_Point.x - s_PrevPt.x;
+                            const float s_Vy = s_Point.y - s_PrevPt.y;
+                            const float s_Len2 = s_Vx * s_Vx + s_Vy * s_Vy;
+                            float s_T = 0.0f;
+                            if (s_Len2 > 1e-4f) {
+                                s_T = ClampF(((s_DoorPos.x - s_PrevPt.x) * s_Vx + (s_DoorPos.y - s_PrevPt.y) * s_Vy) / s_Len2, 0.0f, 1.0f);
+                            }
+                            const float s_Px = s_PrevPt.x + s_Vx * s_T;
+                            const float s_Py = s_PrevPt.y + s_Vy * s_T;
+                            const float s_DistToSeg = std::hypot(s_DoorPos.x - s_Px, s_DoorPos.y - s_Py);
+                            if (s_DistToSeg < s_BestSegDist) {
+                                s_BestSegDist = s_DistToSeg;
+                            }
+                        }
+                        s_PrevPt = s_Point;
+                    }
+                    if (s_BestSegDist <= 1.8f) {
+                        s_DoorsOnRoute.push_back({
+                            { "position", VecJson(s_DoorPos) },
+                            { "distance_to_path_m", s_BestSegDist },
+                            { "has_unlock_prompt", s_Door.m_HasUnlockPrompt }
+                        });
+                    }
+                }
+                s_Out["doors_on_route"] = s_DoorsOnRoute;
+                s_Out["door_count"] = static_cast<int>(s_DoorsOnRoute.size());
             }
             p_Result = McpToolResult{ false, std::move(s_Out) };
+            return true;
+        }
+        if (p_Name == "get_interaction_prompt") {
+            const float s_MaxDist = ClampF(static_cast<float>(ToolArgs::Number(p_Arguments, "max_distance", false, 3.0)), 0.3f, 12.0f);
+            const int s_Limit = static_cast<int>(ToolArgs::ClampedInt(p_Arguments, "limit", 8, 1, 30));
+            const bool s_IncludeItems = ToolArgs::Bool(p_Arguments, "include_items", false, true);
+            p_Result = McpToolResult{ false, GameplayTools::GetInteractionPromptJson(s_MaxDist, s_Limit, s_IncludeItems) };
+            return true;
+        }
+        if (p_Name == "pick_up_item" || p_Name == "pickup_item") {
+            std::string s_ItemId;
+            if (ToolArgs::Has(p_Arguments, "item_id")) {
+                s_ItemId = p_Arguments["item_id"].is_string() ? p_Arguments["item_id"].get<std::string>() : std::to_string(ToolArgs::UInt64(p_Arguments, "item_id", true));
+            }
+            std::string s_Query;
+            for (const char* s_Key : { "query", "item", "title", "name" }) {
+                if (ToolArgs::Has(p_Arguments, s_Key)) {
+                    s_Query = ToolArgs::String(p_Arguments, s_Key, true);
+                    break;
+                }
+            }
+            if (s_ItemId.empty() && s_Query.empty()) {
+                throw ToolArgs::Error("pick_up_item requires 'item_id' (entity id from list_items) or 'query' (item title substring, e.g. 'Coin').");
+            }
+            const GameplayTools::ItemTargetInfo s_Item = GameplayTools::FindItemTarget(s_ItemId, s_Query, false);
+            if (!s_Item.m_Found) {
+                p_Result = McpToolResult{ false, { { "ok", false }, { "error", s_Item.m_Error } } };
+                return true;
+            }
+            if (!s_Item.m_HasPosition) {
+                p_Result = McpToolResult{ false, { { "ok", false }, { "error", "Item '" + s_Item.m_Title + "' has no world position." } } };
+                return true;
+            }
+            const SVector3 s_ItemPos(s_Item.m_X, s_Item.m_Y, s_Item.m_Z);
+            bool s_NeedWalk = ToolArgs::Bool(p_Arguments, "walk", false, true);
+            if (s_NeedWalk) {
+                ZSpatialEntity* s_Spatial = nullptr;
+                SVector3 s_PlayerPos{};
+                if (GetPlayerSpatial(s_Spatial, s_PlayerPos) && Distance3DF(s_PlayerPos, s_ItemPos) <= 1.4f) {
+                    s_NeedWalk = false;
+                }
+            }
+            std::vector<Step> s_Steps;
+            if (s_NeedWalk) {
+                nlohmann::json s_WalkArgs = p_Arguments;
+                s_WalkArgs["type"] = "walk_xyz";
+                s_WalkArgs["x"] = s_Item.m_X;
+                s_WalkArgs["y"] = s_Item.m_Y;
+                s_WalkArgs["z"] = s_Item.m_Z;
+                s_WalkArgs["tolerance"] = ToolArgs::Number(p_Arguments, "tolerance", false, 0.5);
+                if (!s_WalkArgs.contains("timeout_ms")) {
+                    s_WalkArgs["timeout_ms"] = 60000;
+                }
+                s_Steps.push_back(ParseStep(s_WalkArgs, "walk_xyz"));
+            }
+            nlohmann::json s_PickArgs = {
+                { "item_id", std::to_string(s_Item.m_EntityId) },
+                { "max_tries", ToolArgs::ClampedInt(p_Arguments, "max_tries", 4, 1, 12) },
+                { "timeout_ms", ToolArgs::ClampedInt(p_Arguments, "pickup_timeout_ms", 15000, 100, 120000) }
+            };
+            if (ToolArgs::Has(p_Arguments, "reach")) {
+                s_PickArgs["reach"] = p_Arguments["reach"];
+            }
+            s_Steps.push_back(ParseStep(s_PickArgs, "pickup"));
+            StartJob("pick_up_item", std::move(s_Steps), s_Now);
+            p_Result = McpToolResult{ false, JobStatusJson() };
+            return true;
+        }
+        if (p_Name == "take_disguise" || p_Name == "hide_body") {
+            const bool s_Hide = p_Name == "hide_body";
+            const bool s_HasId = ToolArgs::Has(p_Arguments, "actor_id") || ToolArgs::Has(p_Arguments, "id");
+            const bool s_HasName = ToolArgs::Has(p_Arguments, "actor_name") || ToolArgs::Has(p_Arguments, "name");
+            ZActor* s_Actor = nullptr;
+            if (s_HasId) {
+                s_Actor = FindActorById(ToolArgs::UInt64(p_Arguments, ToolArgs::Has(p_Arguments, "actor_id") ? "actor_id" : "id", true));
+            }
+            else if (s_HasName) {
+                s_Actor = FindActorByName(ToolArgs::String(p_Arguments, ToolArgs::Has(p_Arguments, "actor_name") ? "actor_name" : "name", true));
+            }
+            else {
+                throw ToolArgs::Error(std::string(p_Name) + " requires 'actor_id' or 'actor_name' of a subdued/dead NPC.");
+            }
+            if (!s_Actor) {
+                p_Result = McpToolResult{ false, { { "ok", false }, { "error", "Actor not found. Use get_actors / find_subdue_targets to get the current id and name." } } };
+                return true;
+            }
+            const std::string s_ActorName = ActorDisplayName(s_Actor);
+            if (s_Actor->IsAlive() && !s_Actor->IsPacified()) {
+                p_Result = McpToolResult{ false, { { "ok", false }, { "error", "Actor '" + s_ActorName + "' is still conscious. Subdue or eliminate them first (subdue_actor / shoot), or use set_disguise (shortcut)." } } };
+                return true;
+            }
+            SVector3 s_ActorPos{};
+            if (!GetActorWorldPoint(s_Actor, s_ActorPos)) {
+                p_Result = McpToolResult{ false, { { "ok", false }, { "error", "Actor '" + s_ActorName + "' has no spatial position." } } };
+                return true;
+            }
+            ZEntityRef s_ActorRef;
+            s_Actor->GetID(s_ActorRef);
+            const uint64_t s_ActorEntityId = s_ActorRef && s_ActorRef->GetType() ? s_ActorRef->GetType()->m_nEntityID : 0;
+            // Stand about 0.85 m from the body (on the player's side) instead of walking onto
+            // it: from directly above, the camera cannot tilt down far enough to see the body,
+            // and the DISGUISE/DRAG prompts only show within ~1.3 m.
+            SVector3 s_StandPos = s_ActorPos;
+            {
+                ZSpatialEntity* s_PlayerSpatial = nullptr;
+                SVector3 s_PlayerNow{};
+                if (GetPlayerSpatial(s_PlayerSpatial, s_PlayerNow)) {
+                    float s_Dx = s_PlayerNow.x - s_ActorPos.x;
+                    float s_Dy = s_PlayerNow.y - s_ActorPos.y;
+                    const float s_Len = std::hypot(s_Dx, s_Dy);
+                    if (s_Len > 0.25f) {
+                        s_Dx /= s_Len;
+                        s_Dy /= s_Len;
+                    }
+                    else {
+                        s_Dx = 1.0f;
+                        s_Dy = 0.0f;
+                    }
+                    s_StandPos = SVector3(s_ActorPos.x + s_Dx * 0.85f, s_ActorPos.y + s_Dy * 0.85f, s_ActorPos.z);
+                }
+            }
+            const bool s_Walk = ToolArgs::Bool(p_Arguments, "walk", false, true);
+            std::vector<Step> s_Steps;
+            if (s_Walk) {
+                nlohmann::json s_WalkArgs = p_Arguments;
+                s_WalkArgs["type"] = "walk_xyz";
+                s_WalkArgs["x"] = s_StandPos.x;
+                s_WalkArgs["y"] = s_StandPos.y;
+                s_WalkArgs["z"] = s_StandPos.z;
+                s_WalkArgs["tolerance"] = ToolArgs::Number(p_Arguments, "tolerance", false, 0.2);
+                if (!s_WalkArgs.contains("timeout_ms")) {
+                    s_WalkArgs["timeout_ms"] = 60000;
+                }
+                s_Steps.push_back(ParseStep(s_WalkArgs, "walk_xyz"));
+            }
+            nlohmann::json s_ActorBase = s_ActorEntityId != 0
+                ? nlohmann::json{ { "actor_id", std::to_string(s_ActorEntityId) } }
+                : nlohmann::json{ { "actor_name", s_ActorName } };
+            if (s_HasId && s_ActorEntityId == 0) {
+                s_ActorBase = nlohmann::json{ { "id", ToolArgs::Has(p_Arguments, "actor_id") ? std::to_string(ToolArgs::UInt64(p_Arguments, "actor_id", true)) : std::to_string(ToolArgs::UInt64(p_Arguments, "id", true)) } };
+            }
+            if (!s_Hide) {
+                nlohmann::json s_D = s_ActorBase;
+                if (ToolArgs::Has(p_Arguments, "max_tries")) {
+                    s_D["max_tries"] = p_Arguments["max_tries"];
+                }
+                s_Steps.push_back(ParseStep(s_D, "take_disguise"));
+                StartJob("take_disguise", std::move(s_Steps), s_Now);
+                p_Result = McpToolResult{ false, JobStatusJson() };
+                return true;
+            }
+            // hide_body: nearest registered dump spot (dumpbody subaction object) unless explicit coordinates.
+            bool s_HasDump = ToolArgs::Has(p_Arguments, "dump_x") && ToolArgs::Has(p_Arguments, "dump_y") && ToolArgs::Has(p_Arguments, "dump_z");
+            SVector3 s_DumpPos{};
+            if (s_HasDump) {
+                s_DumpPos = SVector3(
+                    static_cast<float>(ToolArgs::Number(p_Arguments, "dump_x", true)),
+                    static_cast<float>(ToolArgs::Number(p_Arguments, "dump_y", true)),
+                    static_cast<float>(ToolArgs::Number(p_Arguments, "dump_z", true))
+                );
+            }
+            else {
+                float s_Best = 1e9f;
+                for (const auto& s_Spot : GameplayTools::GetDumpBodySpots()) {
+                    const SVector3 s_SpotPos(s_Spot.m_X, s_Spot.m_Y, s_Spot.m_Z);
+                    const float s_D = Distance3DF(s_SpotPos, s_ActorPos);
+                    if (s_D < s_Best) {
+                        s_Best = s_D;
+                        s_DumpPos = s_SpotPos;
+                        s_HasDump = true;
+                    }
+                }
+            }
+            if (!s_HasDump) {
+                p_Result = McpToolResult{ false, { { "ok", false }, { "error", "No body dump spot (closet/dumpster) is registered in the current scene. Pass dump_x/dump_y/dump_z of a container, or drag the body manually (press B near the body, walk to the dump spot, press E)." } } };
+                return true;
+            }
+            s_Steps.push_back(ParseStep(s_ActorBase, "drag_body"));
+            {
+                nlohmann::json s_W = p_Arguments;
+                s_W["type"] = "walk_xyz";
+                s_W["x"] = s_DumpPos.x;
+                s_W["y"] = s_DumpPos.y;
+                s_W["z"] = s_DumpPos.z;
+                // The dump spot is usually inside/next to a container, so the walk only needs to
+                // get within reach (~1.2 m). Never run while dragging a body: sprinting through a
+                // door can leave the body behind.
+                s_W["tolerance"] = ToolArgs::Number(p_Arguments, "dump_tolerance", false, 1.2);
+                s_W["run"] = false;
+                s_W["open_doors"] = ToolArgs::Bool(p_Arguments, "open_doors", false, true);
+                if (!s_W.contains("timeout_ms")) {
+                    s_W["timeout_ms"] = 90000;
+                }
+                s_Steps.push_back(ParseStep(s_W, "walk_xyz"));
+            }
+            {
+                nlohmann::json s_D = s_ActorBase;
+                s_D["x"] = s_DumpPos.x;
+                s_D["y"] = s_DumpPos.y;
+                s_D["z"] = s_DumpPos.z;
+                s_D["reach"] = ToolArgs::Number(p_Arguments, "dump_reach", false, 4.5);
+                s_Steps.push_back(ParseStep(s_D, "dump_body"));
+            }
+            StartJob("hide_body", std::move(s_Steps), s_Now);
+            p_Result = McpToolResult{ false, JobStatusJson() };
             return true;
         }
         if (p_Name == "nav_grid_info" || p_Name == "get_nav_grid") {
@@ -2164,7 +3096,10 @@ namespace Automation {
                         "stealth": { "type": "boolean", "description": "Risk-weighted A* around actor vision cones + dynamic replanning + waiting. Default true." },
                         "avoid_trespass": { "type": "boolean", "description": "Refuse to enter nav nodes learned as restricted for your current outfit. Default true." },
                         "allow_trespass": { "type": "boolean", "description": "When true, overrides avoid_trespass to false (go through restricted areas). Default false." },
-                        "wait_if_exposed": { "type": "boolean", "description": "Pause up to 5 s when the next stretch is watched while your current spot is safe. Default true." }
+                        "wait_if_exposed": { "type": "boolean", "description": "Pause up to 5 s when the next stretch is watched while your current spot is safe. Default true." },
+                        "crouch": { "type": "boolean", "description": "Toggle crouch (C) at the start of the walk if standing (quieter/smaller profile). Stays crouched after the walk. Default false." },
+                        "open_doors": { "type": "boolean", "description": "Doors in pathfinding: when blocked near a door action, turn to it, press E (Open) and re-plan. If E does not open it the failure explains the lockpick prompt. Default true." },
+                        "line_of_sight": { "type": "boolean", "description": "Occlusion raycasts: walls/cover block actor vision cones (ZCollisionManager static raycasts). Default true." }
                     },
                     "required": [ "x", "y", "z" ],
                     "additionalProperties": false
@@ -2181,7 +3116,8 @@ namespace Automation {
                         "z": { "type": "number", "description": "Z selects the destination floor." },
                         "stealth": { "type": "boolean", "description": "Risk-weighted routing around actor vision cones. Default true." },
                         "avoid_trespass": { "type": "boolean", "description": "Block nav nodes learned as restricted for your current outfit. Default true." },
-                        "allow_trespass": { "type": "boolean", "description": "When true, overrides avoid_trespass to false. Default false." }
+                        "allow_trespass": { "type": "boolean", "description": "When true, overrides avoid_trespass to false. Default false." },
+                        "line_of_sight": { "type": "boolean", "description": "Occlusion raycasts: walls/cover block actor vision cones. Default true." }
                     },
                     "required": [ "x", "y", "z" ],
                     "additionalProperties": false
@@ -2304,6 +3240,98 @@ namespace Automation {
         ])JSON");
 
         for (const auto& s_Tool : s_MoreTools) {
+            s_Tools.push_back(s_Tool);
+        }
+
+        // Interaction layer (v0.10): pickup / take disguise / hide body / prompt reader.
+        const nlohmann::json s_InteractTools = nlohmann::json::parse(R"JSON([
+            {
+                "name": "pick_up_item",
+                "description": "Pick up a world item (start async job; poll get_action_status). Choose the item with 'item_id' (entity id from list_items / get_situation) or 'query' (title/item-id substring, e.g. 'Coin'; nearest unowned match wins). With walk=true (default) it first pathfinds (stealth-aware) to the item's position if you are more than ~1.4 m away, then aims the camera at the item, presses F, and VERIFIES the item is now owned (result: picked:true, item, held_item, tries). If F does nothing it retries up to max_tries and then fails with the distance and a hint. Items on counters/tables snap to the nearest walkable node and are still in reach. Args also accept the walk_to_xyz options (stealth, avoid_trespass, allow_trespass, wait_if_exposed, run, crouch, tolerance, timeout_ms). Runs as one job with a walk step + pickup step.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "item_id": { "type": "string", "description": "Entity id of the item (decimal string from list_items) or a number." },
+                        "query": { "type": "string", "description": "Item title/item-id substring (e.g. 'Coin', 'Lockpick', 'ICA19'). Nearest unowned match." },
+                        "walk": { "type": "boolean", "description": "Walk to the item first when farther than ~1.4 m. Default true." },
+                        "max_tries": { "type": "integer", "minimum": 1, "maximum": 12, "description": "Max F presses while aiming at the item. Default 4." },
+                        "reach": { "type": "number", "description": "Max distance (m) you may be from the item to try pressing F. Default 3." },
+                        "tolerance": { "type": "number", "description": "Walk arrival tolerance in metres for the walk step. Default 0.5." },
+                        "stealth": { "type": "boolean", "description": "Stealth-aware walking for the walk step. Default true." },
+                        "avoid_trespass": { "type": "boolean", "description": "Avoid learned restricted nav nodes on the walk. Default true." },
+                        "allow_trespass": { "type": "boolean", "description": "When true, allow walking through restricted areas." },
+                        "wait_if_exposed": { "type": "boolean", "description": "Pause up to 5 s if the next stretch is watched. Default true." },
+                        "run": { "type": "boolean", "description": "Hold Shift while walking. Default false." },
+                        "crouch": { "type": "boolean", "description": "Crouch for the walk. Default false." },
+                        "timeout_ms": { "type": "integer", "description": "Walk step timeout in ms. Default 60000." },
+                        "pickup_timeout_ms": { "type": "integer", "description": "Pickup step timeout in ms. Default 15000." }
+                    },
+                    "additionalProperties": true
+                }
+            },
+            {
+                "name": "take_disguise",
+                "description": "Take the disguise of a subdued/dead NPC (start async job; poll get_action_status). Provide 'actor_id' or 'actor_name' (from get_actors / find_subdue_targets / get_situation). With walk=true (default) it pathfinds (stealth-aware) to the body, aims at it, presses T, waits, and VERIFIES the player's outfit key changed (result: changed:true, from_outfit_key, outfit_key, outfit, actor_name). Fails early if the actor is still conscious (subdue/shoot first) or has no disguise left. This is the legit no-teleport alternative to set_disguise. Args also accept the walk_to_xyz options (stealth, avoid_trespass, allow_trespass, wait_if_exposed, run, crouch, tolerance, timeout_ms).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "actor_id": { "type": "string", "description": "Actor entity id (from get_actors / find_subdue_targets)." },
+                        "actor_name": { "type": "string", "description": "Actor name or unique substring (alternative to actor_id)." },
+                        "walk": { "type": "boolean", "description": "Walk to the body first. Default true." },
+                        "max_tries": { "type": "integer", "minimum": 1, "maximum": 12, "description": "Max T presses while looking at the body. Default 4." },
+                        "reach": { "type": "number", "description": "Max distance (m) to the body before giving up. Default 3." },
+                        "tolerance": { "type": "number", "description": "Walk arrival tolerance in metres. Default 0.7." },
+                        "stealth": { "type": "boolean", "description": "Stealth-aware walking. Default true." },
+                        "avoid_trespass": { "type": "boolean", "description": "Avoid learned restricted nav nodes. Default true." },
+                        "allow_trespass": { "type": "boolean", "description": "When true, allow walking through restricted areas." },
+                        "wait_if_exposed": { "type": "boolean", "description": "Pause up to 5 s if the next stretch is watched. Default true." },
+                        "run": { "type": "boolean", "description": "Hold Shift while walking. Default false." },
+                        "crouch": { "type": "boolean", "description": "Crouch for the walk. Default false." },
+                        "timeout_ms": { "type": "integer", "description": "Walk step timeout in ms. Default 60000." }
+                    },
+                    "additionalProperties": true
+                }
+            },
+            {
+                "name": "hide_body",
+                "description": "Drag a subdued/dead NPC's body to the nearest registered body container (closet/dumpster) and dump it (start async job; poll get_action_status). Provide 'actor_id' or 'actor_name'. Steps: walk to the body (walk=true, default, stealth-aware) -> aim at it and press B to drag (verified via the actor's 'being dragged' flag) -> walk to the dump spot (nearest dumpbody action to the body, or explicit dump_x/dump_y/dump_z; the dump prompt is [G] DUMP; never runs while dragging so the body is not left behind) -> aim at the container, press G to dump and VERIFY the body is hidden (result: hidden:true). Fails with a clear hint if the actor is conscious, already hidden, or the dump did not register (e.g. not dragging any more). Args also accept the walk_to_xyz options (stealth, avoid_trespass, allow_trespass, wait_if_exposed, run, crouch, timeout_ms).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "actor_id": { "type": "string", "description": "Actor entity id (from get_actors / find_subdue_targets)." },
+                        "actor_name": { "type": "string", "description": "Actor name or unique substring (alternative to actor_id)." },
+                        "dump_x": { "type": "number", "description": "Optional dump spot X (from list_actions subaction object_position of a Dump action; default nearest)." },
+                        "dump_y": { "type": "number", "description": "Optional dump spot Y." },
+                        "dump_z": { "type": "number", "description": "Optional dump spot Z." },
+                        "walk": { "type": "boolean", "description": "Walk to the body first. Default true." },
+                        "dump_tolerance": { "type": "number", "description": "Arrival tolerance for the walk to the dump spot. Default 1.2." },
+                        "dump_reach": { "type": "number", "description": "Max distance (m) from the dump spot to press E. Default 4.5." },
+                        "stealth": { "type": "boolean", "description": "Stealth-aware walking. Default true." },
+                        "avoid_trespass": { "type": "boolean", "description": "Avoid learned restricted nav nodes. Default true." },
+                        "allow_trespass": { "type": "boolean", "description": "When true, allow walking through restricted areas." },
+                        "wait_if_exposed": { "type": "boolean", "description": "Pause up to 5 s if the next stretch is watched. Default true." },
+                        "run": { "type": "boolean", "description": "Hold Shift while walking. Default false." },
+                        "crouch": { "type": "boolean", "description": "Crouch for the walk. Default false." },
+                        "timeout_ms": { "type": "integer", "description": "First walk step timeout in ms. Default 60000." }
+                    },
+                    "additionalProperties": true
+                }
+            },
+            {
+                "name": "get_interaction_prompt",
+                "description": "Prompt reader: synchronously list the interactions available around the player right now and the key to press. Built from the scene's ZHM5ActionManager actions/subactions (Open/Close/Unlock doors, Use/Place/Poison/Turn On/Talk To/Trigger Fire Alarm/End Mission, Enter/Leave/Dump containers), unowned world items (Pick up) and nearby actors (Take disguise, Drag body for subdued/dead NPCs; Subdue for a very close living NPC). Each candidate has kind (action/item/actor), prompt, description, key (suggested: e=open/close/use/closet, f=pick up, t=take disguise, b=drag body, q=subdue, g=dump body, g then Enter=lockpick on Unlock), position, distance, angle_deg and in_front. Filtered to max_distance (default 3 m) and ranked by view angle + distance; 'primary' is the best in-view candidate. Heuristic (not the exact HUD focus): Vault/Climb and weapon-draw prompts are not listed; confirm with a screenshot when a key does nothing. get_situation also includes the single primary prompt.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "max_distance": { "type": "number", "minimum": 0.3, "maximum": 12, "description": "Radius in metres. Default 3." },
+                        "limit": { "type": "integer", "minimum": 1, "maximum": 30, "description": "Max candidates. Default 8." },
+                        "include_items": { "type": "boolean", "description": "Include nearby unowned items (Pick up, F). Default true." }
+                    },
+                    "additionalProperties": false
+                }
+            }
+        ])JSON");
+        for (const auto& s_Tool : s_InteractTools) {
             s_Tools.push_back(s_Tool);
         }
         return s_Tools;
