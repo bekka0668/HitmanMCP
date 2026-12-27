@@ -13,15 +13,19 @@ these rules in the MCP `initialize` instructions and exposes the full text via `
 
 1. Call `get_state` first. Only act when `player_present` is true and gameplay is active
    (`stage_name` = `playing`). If the player is missing, wait a few seconds and check again,
-   or ask the user - do not blindly press keys in menus or during loading.
+   or ask the user - do not blindly press keys in menus or during loading. Once in a mission,
+   call `get_situation` at the start and after anything important: it combines scene/player,
+   held item + ammo, live `alerts`, live `objectives`, nearby actors/items and short hints in
+   one compact call.
 2. One async action at a time. `walk_to_xyz`, `walk_to`, `walk_path`, `aim_at`, `shoot`,
-   `run_sequence` return a job immediately; poll `get_action_status` until `state` is `done`,
-   `failed` or `cancelled`. Starting a new action cancels the running one. Use `cancel_action`
-   to stop.
+   `run_sequence`, `equip_item` return a job immediately; poll `get_action_status` until
+   `state` is `done`, `failed` or `cancelled`. Starting a new action cancels the running one.
+   Use `cancel_action` to stop. (`reload`, `holster_item`, `press_key`, `list_*`, `get_situation`
+   are synchronous.)
 3. Read errors and adapt. Do not repeat a failing call unchanged. If a call returns a
    game-thread timeout, the scene is loading or stalled: wait, call `get_state`, retry once.
-4. Verify with live data (`get_player`, `get_camera`, `get_actors`, `screenshot`) instead of
-   assuming. Actor/entity ids can change between scenes; re-query them.
+4. Verify with live data (`get_situation`, `get_player`, `get_camera`, `get_actors`, `screenshot`)
+   instead of assuming. Actor/entity ids can change between scenes; re-query them.
 5. Prefer normal gameplay over cheats. `teleport_player`, `teleport_actor`, `kill_actor` and
    `set_disguise` are shortcuts - do not use them when the user asks for a legit/no-teleport
    run (e.g. Silent Assassin).
@@ -62,9 +66,24 @@ these rules in the MCP `initialize` instructions and exposes the full text via `
   (`Enter`) and, if that is not a gun, cycles through the slots (`Tab` -> `Right` -> `Enter`)
   until a firearm is in hand. Right-click alone only zooms while the gun is holstered, so
   always use `shoot` / a `run_sequence` shoot step instead of tapping `RMB`/`LMB` yourself.
-  The result reports `rounds_fired` and `auto_equipped_weapon`. After the job ends the gun
+  It reads live ammo from the weapon: when the magazine runs empty during a burst and reserve
+  ammo exists it automatically taps `R` and waits for the reload; if the gun is completely
+  empty (0 in magazine, 0 in reserve) it fails before firing, or stops early with
+  `ammo_empty: true` after firing some. The result reports `rounds_fired`, `rounds_requested`,
+  `auto_equipped_weapon`, `reloads`, `ammo_after` and `ammo_empty`. After the job ends the gun
   stays in your hand by default (auto-holster is opt-in and off by default) - call
   `holster_item` or press `H` to put it away.
+- **Ammo & reload**: `get_situation` / `get_player_inventory` report `ammo` =
+  `{in_magazine, magazine_capacity, in_pocket, ammo_type, ammo_type_name, infinite_ammo}`
+  whenever a firearm is in hand. `reload` taps `R`; wait ~2-3 s then confirm `in_magazine`
+  increased. It refuses with `magazine_full` / `no_firearm_in_hand` / `no_reserve_ammo`. Do
+  not try to shoot an empty gun again and again - reload it, switch guns with `equip_item`, or
+  change plan.
+- **Equipping**: `equip_item {query: "Baller"}` equips an inventory item by title/item-id
+  substring; add `firearm: true` to take out any gun (`equip_item {firearm: true}`). It
+  returns immediately; poll `get_action_status`. It stops as soon as the held item matches and
+  otherwise fails listing the inventory items it saw. Use it instead of blind Tab/Right/Enter
+  cycling when you want a specific item.
 - **When to use the gun - your own judgment**: getting the gun out and shooting is a normal
   option, not a last resort. Use it when:
   - you are caught or compromised: HUD shows COMPROMISED / HUNTED / COMBAT, a guard is
@@ -85,9 +104,16 @@ these rules in the MCP `initialize` instructions and exposes the full text via `
 
 ## Outfits, restricted areas and witnesses
 
-- The HUD in screenshots is the ground truth: `TRESPASSING` (yellow) = your outfit is not
-  allowed here; `FOUND TRESPASSING`, `SEARCHING`, `COMPROMISED`, `HUNTED`, `COMBAT` (red) =
-  guards are onto you.
+- `get_situation.alerts` gives live AI state without a screenshot: `status` is derived from
+  the game's flags/counters - `clear`, `trespassing`, `trespassing_spotted`, `suspicious`,
+  `compromised`, `searching`, or `hunted` (guards actively hunting/engaging, possibly open
+  combat). It also reports `trespassing`, `trespassing_spotted`, `disguise_compromised`,
+  `body_found`, `hitman_in_vision`, `npc_question`/`npc_exclamation`,
+  `holding_illegal_weapon`, `disguise_health`, and `counts` (`enemies_alerted`,
+  `enemies_alerted_armed`, `enemies_engaged`, `enemies_in_combat`). `status` is a heuristic
+  (the HUD text is not read directly); use `counts` + a screenshot when you need the exact HUD
+  state. `TRESPASSING` (yellow) = outfit not allowed here; `SEARCHING`/`COMPROMISED`/`HUNTED`/
+  `COMBAT` = guards are onto you.
 - `get_area_intel` shows your outfit (AI category/flags), people nearby and whether they wear
   the same outfit (a strong hint the disguise is legal here). `list_outfits` lists outfits
   with AI category and access hints: Security/Bodyguard/Cop -> restricted/security zones;
@@ -120,15 +146,19 @@ these rules in the MCP `initialize` instructions and exposes the full text via `
 - Do not leave knocked-out or dead bodies in open, patrolled areas.
 - Avoid `kill_actor` (instant lethal) and public gunfire.
 - Verify the target is down with `get_actor`. `get_contract_info` shows the contract
-  objectives/targets and loadout from contract data; there is no live objective-state readout
-  yet.
+  objectives/targets and loadout; `get_situation.objectives` shows the **live** objective state
+  (`total`, `completed`, `failed`, `all_completed`, and per-objective `category` + `state`:
+  `in_progress` / `completed` / `failed`). When `all_completed` is true, reach the exit (if the
+  mission does not end automatically).
 
 ## Holding items, illegal items and holstering
 
-- `get_player_inventory` reports `held_item` (item currently in hand: title, item type, `illegal`,
-  `holdable`, `firearm`) or `null`, plus `holding_illegal_item`, `holding_firearm` and
-  `auto_holster_illegal`. `list_items` reports `illegal`, `holdable` and `firearm` for every
-  item.
+- `get_situation` / `get_player_inventory` report `held_item` (item currently in hand: title,
+  item type, `illegal`, `holdable`, `firearm`, `ammo` for guns) or `null`, plus
+  `holding_illegal_item`, `holding_firearm`, top-level `ammo` and `auto_holster_illegal`.
+  `list_items` reports `illegal`, `holdable` and `firearm` for every item. Use `equip_item` to
+  take an inventory item/gun out by name, and `reload` (R) to refill an empty magazine from
+  reserve ammo.
 - `illegal: true` is the game's red **ILLEGAL ITEM** HUD badge (e.g. ICA Remote Explosive,
   Flash Grenade, pistols). Walking around with an illegal item in hand gets you spotted or
   trespassed quickly.
@@ -140,9 +170,9 @@ these rules in the MCP `initialize` instructions and exposes the full text via `
   `shoot` / `aim_at` / `run_sequence` job is running, a mouse/key input is held, or the game is
   not foreground).
 - After a `shoot` job finishes the gun stays in your hand by default - call `holster_item` or
-  press `H` to put it away. To use it again just call `shoot` - it automatically takes the gun
-  out again if needed; `H` also unholsters the last item when the hands are empty, but `shoot`
-  is the reliable way.
+  press `H` to put it away. To use it again just call `shoot` (it auto-draws and auto-reloads)
+  or `equip_item {firearm: true}` then `shoot`; `H` also unholsters the last item when the
+  hands are empty, but `shoot` / `equip_item` are the reliable ways.
 
 ## Items and interactions
 
@@ -173,7 +203,8 @@ these rules in the MCP `initialize` instructions and exposes the full text via `
 
 ## When you are stuck - checklist
 
-1. `get_state`: paused? loading? player present?
+1. `get_state` / `get_situation`: paused? loading? player present? What do `alerts`,
+   `objectives`, `held_item`/`ammo` and `hints` say?
 2. `screenshot`, `get_player`, `get_camera`: where am I and what am I looking at?
 3. `get_action_status`: is a job running or failed, and what is the error?
 4. Path blocked: `cancel_action` -> `plan_path` -> intermediate waypoints / `walk_path` /

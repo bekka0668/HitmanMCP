@@ -79,7 +79,8 @@ namespace {
         WalkTo,
         WalkXyz,
         AimAt,
-        Shoot
+        Shoot,
+        EquipItem
     };
 
     const char* StepTypeName(const StepType p_Type) {
@@ -93,6 +94,7 @@ namespace {
             case StepType::WalkXyz: return "walk_xyz";
             case StepType::AimAt: return "aim_at";
             case StepType::Shoot: return "shoot";
+            case StepType::EquipItem: return "equip_item";
             default: return "unknown";
         }
     }
@@ -146,6 +148,11 @@ namespace {
         int m_Rounds = 1;
         int64_t m_GapMs = 160;
         int64_t m_AimSettleMs = 250;
+
+        // EquipItem
+        std::string m_ItemQuery;
+        bool m_MatchFirearm = false;
+        int m_MaxCycles = 12;
     };
 
     struct StepState {
@@ -187,6 +194,20 @@ namespace {
         bool m_AutoEquipped = false;
         int m_RoundsDone = 0;
         int m_ForegroundFails = 0;
+        // Shoot: auto-reload bookkeeping.
+        int m_ReloadTries = 0;
+        int m_Reloads = 0;
+        bool m_AmmoEmpty = false;
+        int m_MagBeforeShot = -1;
+        int m_MissedShots = 0;
+        // Total rounds (magazine + reserve) when the burst started; used for the ground-truth
+        // rounds_fired count (total ammo consumed) and the requested-rounds limit.
+        int m_TotalAmmoStart = -1;
+        // EquipItem: inventory cycling bookkeeping.
+        int m_EquipAttempts = 0;
+        std::vector<std::string> m_SeenItemKeys;
+        std::vector<std::string> m_SeenItemTitles;
+        bool m_AlreadyEquipped = false;
         // Pathfinding waypoints for walk_xyz (computed on the game thread when the step starts).
         std::vector<SVector3> m_PathPoints;
         size_t m_PathIndex = 0;
@@ -449,12 +470,35 @@ namespace {
             s_Step.m_GapMs = ToolArgs::ClampedInt(p_Obj, "gap_ms", 160, 0, 5000);
             s_Step.m_AimSettleMs = ToolArgs::ClampedInt(p_Obj, "aim_ms", 250, 0, 5000);
             s_Step.m_ToleranceDeg = static_cast<float>(ClampF(static_cast<float>(ToolArgs::Number(p_Obj, "tolerance_deg", false, 0.8)), 0.05f, 15.0f));
+            // Per round: trigger hold + gap + shot verification window; plus generous time for
+            // auto-reloads (one magazine per 7 rounds on a pistol) and initial auto-draw/aim.
             const int64_t s_DefaultTimeout =
-                4000 + (s_Step.m_Target.IsSet() ? 5000 : 0) + s_Step.m_Rounds * (s_Step.m_HoldMs + s_Step.m_GapMs);
+                6000 + (s_Step.m_Target.IsSet() ? 5000 : 0) +
+                s_Step.m_Rounds * (s_Step.m_HoldMs + s_Step.m_GapMs + 1000) +
+                ((s_Step.m_Rounds + 6) / 7) * 3500;
             s_Step.m_TimeoutMs = ToolArgs::ClampedInt(p_Obj, "timeout_ms", s_DefaultTimeout, 100, 600000);
             return s_Step;
         }
-        throw ToolArgs::Error("Unknown sequence step type: '" + s_Type + "'. Supported: key, mousemove, mousebutton, mousewheel, wait, walk_to, walk_xyz, aim_at, shoot.");
+        if (s_Type == "equip_item") {
+            s_Step.m_Type = StepType::EquipItem;
+            if (ToolArgs::Has(p_Obj, "query")) {
+                s_Step.m_ItemQuery = ToolArgs::String(p_Obj, "query", true);
+            }
+            else if (ToolArgs::Has(p_Obj, "item")) {
+                s_Step.m_ItemQuery = ToolArgs::String(p_Obj, "item", true);
+            }
+            else if (ToolArgs::Has(p_Obj, "title")) {
+                s_Step.m_ItemQuery = ToolArgs::String(p_Obj, "title", true);
+            }
+            s_Step.m_MatchFirearm = ToolArgs::Bool(p_Obj, "firearm", false, false);
+            if (s_Step.m_ItemQuery.empty() && !s_Step.m_MatchFirearm) {
+                throw ToolArgs::Error("equip_item requires 'query' (item title/item id substring) or 'firearm': true to equip any firearm.");
+            }
+            s_Step.m_MaxCycles = static_cast<int>(ToolArgs::ClampedInt(p_Obj, "max_cycles", 12, 1, 24));
+            s_Step.m_TimeoutMs = ToolArgs::ClampedInt(p_Obj, "timeout_ms", static_cast<int64_t>(s_Step.m_MaxCycles) * 3000 + 6000, 100, 180000);
+            return s_Step;
+        }
+        throw ToolArgs::Error("Unknown sequence step type: '" + s_Type + "'. Supported: key, mousemove, mousebutton, mousewheel, wait, walk_to, walk_xyz, aim_at, shoot, equip_item.");
     }
 
     ZActor* FindActorById(const uint64_t p_Id) {
@@ -1045,6 +1089,152 @@ namespace {
         });
     }
 
+    std::string ToLowerCopyA(std::string p_Value) {
+        std::transform(
+            p_Value.begin(), p_Value.end(), p_Value.begin(),
+            [](const unsigned char p_Char) { return static_cast<char>(std::tolower(p_Char)); }
+        );
+        return p_Value;
+    }
+
+    bool HeldItemMatchesSpec(const Step& p_Step, const GameplayTools::HeldItemInfo& p_Item) {
+        if (!p_Item.m_HasItem) {
+            return false;
+        }
+        if (p_Step.m_MatchFirearm && !p_Item.m_IsFirearm) {
+            return false;
+        }
+        if (p_Step.m_ItemQuery.empty()) {
+            return true;
+        }
+        const std::string s_Query = ToLowerCopyA(p_Step.m_ItemQuery);
+        return ToLowerCopyA(p_Item.m_Title).find(s_Query) != std::string::npos ||
+            ToLowerCopyA(p_Item.m_ItemId).find(s_Query) != std::string::npos;
+    }
+
+    std::string SeenItemsSummary(const StepState& p_State) {
+        std::string s_Out;
+        for (size_t i = 0; i < p_State.m_SeenItemTitles.size(); ++i) {
+            if (i > 0) {
+                s_Out += ", ";
+            }
+            s_Out += p_State.m_SeenItemTitles[i];
+        }
+        return s_Out.empty() ? "(none)" : s_Out;
+    }
+
+    TickResult TickEquipItem(Step& p_Step, StepState& p_State, const uint64_t p_Now) {
+        if (p_State.m_Stage == 0) {
+            const GameplayTools::HeldItemInfo s_Held = GameplayTools::GetHeldItemInfo();
+            if (HeldItemMatchesSpec(p_Step, s_Held)) {
+                return Done({
+                    { "equipped", true },
+                    { "already_equipped", true },
+                    { "attempts", 0 },
+                    { "item", GameplayTools::GetHeldItemJson() }
+                });
+            }
+            if (IsPaused()) {
+                return Fail("The game is paused; unpause it with set_paused(false) before calling equip_item.");
+            }
+            p_State.m_DeadlineAt = p_Now + static_cast<uint64_t>(p_Step.m_TimeoutMs);
+            p_State.m_ForegroundFails = 0;
+            p_State.m_EquipAttempts = 0;
+            p_State.m_SeenItemKeys.clear();
+            p_State.m_SeenItemTitles.clear();
+            if (!InputTools::InjectKeyTap("tab", 100, true)) {
+                return Fail("Could not press Tab to open the inventory.");
+            }
+            p_State.m_PhaseAt = p_Now;
+            p_State.m_Stage = 11;
+            return Running();
+        }
+
+        if (!InputTools::EnsureForeground(true)) {
+            if (!InputTools::StealFocusEnabled()) {
+                return Fail("The HITMAN window is not in the foreground, so inventory input cannot be injected. Call focus_game to bring the game to the front (if that is okay for the user), focus the game window yourself, or set steal_focus = true in hitmanmcp.ini.");
+            }
+            if (++p_State.m_ForegroundFails > 60) {
+                return Fail("The game window could not be brought to the foreground; cannot equip an item. Click the game window once or call focus_game.");
+            }
+            return Running();
+        }
+        p_State.m_ForegroundFails = 0;
+
+        switch (p_State.m_Stage) {
+            case 11: {
+                if (p_Now - p_State.m_PhaseAt >= 750) {
+                    InputTools::InjectKeyTap("enter", 100, true);
+                    p_State.m_PhaseAt = p_Now;
+                    p_State.m_Stage = 12;
+                }
+                return Running();
+            }
+            case 12: {
+                if (p_Now - p_State.m_PhaseAt < 1050) {
+                    return Running();
+                }
+                const GameplayTools::HeldItemInfo s_Held = GameplayTools::GetHeldItemInfo();
+                if (HeldItemMatchesSpec(p_Step, s_Held)) {
+                    return Done({
+                        { "equipped", true },
+                        { "already_equipped", false },
+                        { "attempts", p_State.m_EquipAttempts + 1 },
+                        { "item", GameplayTools::GetHeldItemJson() }
+                    });
+                }
+                ++p_State.m_EquipAttempts;
+                const std::string s_Title = s_Held.m_HasItem
+                    ? (s_Held.m_Title.empty() ? std::string("(unnamed item)") : s_Held.m_Title)
+                    : std::string("(empty hand)");
+                const std::string s_Key = s_Held.m_HasItem
+                    ? (!s_Held.m_ItemId.empty() ? s_Held.m_ItemId : ToLowerCopyA(s_Title))
+                    : std::string("(empty)");
+                if (std::find(p_State.m_SeenItemKeys.begin(), p_State.m_SeenItemKeys.end(), s_Key) != p_State.m_SeenItemKeys.end()) {
+                    return Fail(
+                        "Could not find an item matching " + (p_Step.m_ItemQuery.empty() ? std::string("any firearm") : "'" + p_Step.m_ItemQuery + "'") +
+                        " in the inventory: wrapped around after " + std::to_string(p_State.m_EquipAttempts) +
+                        " equip(s). Items seen: " + SeenItemsSummary(p_State) +
+                        ". Check the exact item name with get_player_inventory/list_items; the item may not be in the player's inventory."
+                    );
+                }
+                p_State.m_SeenItemKeys.push_back(s_Key);
+                p_State.m_SeenItemTitles.push_back(s_Title);
+                if (p_State.m_EquipAttempts >= p_Step.m_MaxCycles) {
+                    return Fail(
+                        "Could not find an item matching " + (p_Step.m_ItemQuery.empty() ? std::string("any firearm") : "'" + p_Step.m_ItemQuery + "'") +
+                        " after equipping " + std::to_string(p_State.m_EquipAttempts) +
+                        " inventory slot(s). Items seen: " + SeenItemsSummary(p_State) + "."
+                    );
+                }
+                if (!InputTools::InjectKeyTap("tab", 100, true)) {
+                    return Fail("Could not press Tab to open the inventory.");
+                }
+                p_State.m_PhaseAt = p_Now;
+                p_State.m_Stage = 13;
+                return Running();
+            }
+            case 13: {
+                if (p_Now - p_State.m_PhaseAt >= 750) {
+                    InputTools::InjectKeyTap("right", 100, true);
+                    p_State.m_PhaseAt = p_Now;
+                    p_State.m_Stage = 14;
+                }
+                return Running();
+            }
+            case 14: {
+                if (p_Now - p_State.m_PhaseAt >= 350) {
+                    InputTools::InjectKeyTap("enter", 100, true);
+                    p_State.m_PhaseAt = p_Now;
+                    p_State.m_Stage = 12;
+                }
+                return Running();
+            }
+            default:
+                return Fail("Internal equip_item state error.");
+        }
+    }
+
     TickResult TickShoot(Step& p_Step, StepState& p_State, const uint64_t p_Now) {
         if (p_State.m_Stage == 0) {
             p_State.m_Stage = 10; // first make sure a firearm is actually in hand
@@ -1202,34 +1392,149 @@ namespace {
                 }
                 p_State.m_Stage = 4;
                 p_State.m_RoundsDone = 0;
+                p_State.m_TotalAmmoStart = -1;
                 p_State.m_NextFireAt = p_Now;
                 return Running();
             }
             case 4: {
-                if (p_State.m_RoundsDone >= p_Step.m_Rounds) {
-                    ReleaseShootButtons(p_State);
-                    return Done({
-                        { "rounds_fired", p_State.m_RoundsDone },
-                        { "rounds_requested", p_Step.m_Rounds },
-                        { "used_aim", p_Step.m_UseAim },
-                        { "had_target", s_HasTarget },
-                        { "auto_equipped_weapon", p_State.m_AutoEquipped }
-                    });
+                const GameplayTools::HeldFirearmInfo s_Ammo = GameplayTools::GetHeldFirearmInfo();
+                if (p_State.m_TotalAmmoStart < 0 && s_Ammo.m_Valid) {
+                    p_State.m_TotalAmmoStart = s_Ammo.m_BulletsInMagazine + s_Ammo.m_AmmoInPocket;
                 }
+                const int s_Fired = !s_Ammo.m_Valid ? p_State.m_RoundsDone
+                    : (s_Ammo.m_InfiniteAmmo ? p_State.m_RoundsDone
+                        : (p_State.m_TotalAmmoStart >= 0 ? p_State.m_TotalAmmoStart - (s_Ammo.m_BulletsInMagazine + s_Ammo.m_AmmoInPocket) : p_State.m_RoundsDone));
+                if (s_Fired >= p_Step.m_Rounds) {
+                    ReleaseShootButtons(p_State);
+                    p_State.m_AmmoEmpty = false;
+                    p_State.m_PhaseAt = p_Now;
+                    p_State.m_Stage = 6; // let the last shot settle before reading ammo_after
+                    return Running();
+                }
+                if (!s_Ammo.m_Valid) {
+                    return Fail("No firearm is in hand while shooting (it may have been dropped or holstered). Call shoot again or equip_item first.");
+                }
+                if (s_Ammo.m_BulletsInMagazine <= 0) {
+                    const bool s_HasReserve = s_Ammo.m_InfiniteAmmo || s_Ammo.m_AmmoInPocket > 0;
+                    if (!s_HasReserve || p_State.m_ReloadTries >= 3) {
+                        if (s_Fired == 0) {
+                            return Fail(
+                                s_HasReserve
+                                    ? "The firearm stayed empty after 3 reload attempts. Check that the game is unpaused and the weapon can reload, or equip another weapon with equip_item."
+                                    : "The firearm is empty: 0 rounds in the magazine and 0 in reserve ammo. Equip another weapon with equip_item or use a different approach."
+                            );
+                        }
+                        ReleaseShootButtons(p_State);
+                        p_State.m_AmmoEmpty = true;
+                        p_State.m_PhaseAt = p_Now;
+                        p_State.m_Stage = 6;
+                        return Running();
+                    }
+                    if (p_State.m_LmbDown) {
+                        InputTools::InjectMouseButton("left", false);
+                        p_State.m_LmbDown = false;
+                    }
+                    ++p_State.m_ReloadTries;
+                    ++p_State.m_Reloads;
+                    InputTools::InjectKeyTap("r", 100, true);
+                    p_State.m_PhaseAt = p_Now;
+                    p_State.m_Stage = 5;
+                    return Running();
+                }
+                p_State.m_ReloadTries = 0;
                 if (p_State.m_LmbDown) {
                     if (p_Now - p_State.m_PhaseAt >= static_cast<uint64_t>(p_Step.m_HoldMs)) {
                         InputTools::InjectMouseButton("left", false);
                         p_State.m_LmbDown = false;
-                        ++p_State.m_RoundsDone;
-                        p_State.m_NextFireAt = p_Now + static_cast<uint64_t>(p_Step.m_GapMs);
+                        p_State.m_PhaseAt = p_Now;
+                        p_State.m_Stage = 7; // verify the shot actually consumed a round
                     }
                 }
                 else if (p_Now >= p_State.m_NextFireAt) {
+                    // Capture the magazine count BEFORE pulling the trigger: the game may apply
+                    // the decrement while the trigger is still held (before we release it).
+                    p_State.m_MagBeforeShot = s_Ammo.m_BulletsInMagazine;
                     InputTools::InjectMouseButton("left", true);
                     p_State.m_LmbDown = true;
                     p_State.m_PhaseAt = p_Now;
                 }
                 return Running();
+            }
+            case 7: {
+                // Verify the trigger pull actually fired a round (magazine count dropped) before
+                // counting it. A click during a reload/animation can be swallowed by the game;
+                // retry the same round a few times instead of over-reporting rounds_fired.
+                // The game takes ~0.4 s after the click to apply the magazine decrement, so wait
+                // long enough before deciding the shot did not happen.
+                if (p_Now - p_State.m_PhaseAt < 420) {
+                    return Running();
+                }
+                const GameplayTools::HeldFirearmInfo s_Ammo = GameplayTools::GetHeldFirearmInfo();
+                if (!s_Ammo.m_Valid) {
+                    return Fail("No firearm is in hand after firing (it may have been dropped or holstered).");
+                }
+                if (s_Ammo.m_BulletsInMagazine < p_State.m_MagBeforeShot) {
+                    ++p_State.m_RoundsDone;
+                    p_State.m_MissedShots = 0;
+                    p_State.m_NextFireAt = p_Now + static_cast<uint64_t>(p_Step.m_GapMs);
+                    p_State.m_Stage = 4;
+                    return Running();
+                }
+                ++p_State.m_MissedShots;
+                if (p_State.m_MissedShots >= 5) {
+                    return Fail("The firearm did not fire after 5 trigger pulls (the magazine stayed at " + std::to_string(s_Ammo.m_BulletsInMagazine) + " rounds). The gun may be jammed/disabled by the current animation; call cancel_action and try again or use another weapon.");
+                }
+                p_State.m_NextFireAt = p_Now;
+                p_State.m_PhaseAt = p_Now;
+                p_State.m_Stage = 4;
+                return Running();
+            }
+            case 5: {
+                // An empty magazine triggered a reload (R) in stage 4; wait for the magazine to fill.
+                const GameplayTools::HeldFirearmInfo s_Ammo = GameplayTools::GetHeldFirearmInfo();
+                if (!s_Ammo.m_Valid) {
+                    return Fail("No firearm is in hand while reloading (it may have been dropped or holstered).");
+                }
+                if (s_Ammo.m_BulletsInMagazine > 0) {
+                    p_State.m_ReloadTries = 0;
+                    p_State.m_NextFireAt = p_Now;
+                    p_State.m_PhaseAt = p_Now;
+                    p_State.m_Stage = 4;
+                    return Running();
+                }
+                if (p_Now - p_State.m_PhaseAt >= 3200) {
+                    return Fail(
+                        "Reload did not add any rounds after 3.2 seconds (magazine " + std::to_string(s_Ammo.m_BulletsInMagazine) + "/" + std::to_string(s_Ammo.m_MagazineCapacity) +
+                        ", in pocket " + std::to_string(s_Ammo.m_AmmoInPocket) + "). The reload may have been interrupted or blocked; call cancel_action, then reload manually or equip another weapon."
+                    );
+                }
+                return Running();
+            }
+            case 6: {
+                // Short settle window so the game has applied the last shot before we report ammo_after.
+                if (p_Now - p_State.m_PhaseAt < 350) {
+                    return Running();
+                }
+                const GameplayTools::HeldFirearmInfo s_Ammo = GameplayTools::GetHeldFirearmInfo();
+                int s_RoundsFired = p_State.m_RoundsDone;
+                if (s_Ammo.m_Valid && !s_Ammo.m_InfiniteAmmo && p_State.m_TotalAmmoStart >= 0) {
+                    // Ground truth: every bullet fired reduces magazine + reserve by one.
+                    s_RoundsFired = (std::max)(0, p_State.m_TotalAmmoStart - (s_Ammo.m_BulletsInMagazine + s_Ammo.m_AmmoInPocket));
+                }
+                nlohmann::json s_Result = {
+                    { "rounds_fired", s_RoundsFired },
+                    { "rounds_requested", p_Step.m_Rounds },
+                    { "used_aim", p_Step.m_UseAim },
+                    { "had_target", s_HasTarget },
+                    { "auto_equipped_weapon", p_State.m_AutoEquipped },
+                    { "reloads", p_State.m_Reloads },
+                    { "ammo_after", GameplayTools::GetHeldFirearmAmmoJson() }
+                };
+                if (p_State.m_AmmoEmpty) {
+                    s_Result["ammo_empty"] = true;
+                    s_Result["note"] = "Stopped early: the firearm is empty (no usable reserve ammo). Equip another weapon with equip_item if you need more shots.";
+                }
+                return Done(std::move(s_Result));
             }
             default:
                 return Fail("Internal shoot state error.");
@@ -1427,6 +1732,7 @@ namespace Automation {
             case StepType::WalkXyz: s_Result = TickWalk(s_Step, s_State, p_NowMs); break;
             case StepType::AimAt: s_Result = TickAim(s_Step, s_State, p_NowMs); break;
             case StepType::Shoot: s_Result = TickShoot(s_Step, s_State, p_NowMs); break;
+            case StepType::EquipItem: s_Result = TickEquipItem(s_Step, s_State, p_NowMs); break;
             default: s_Result = TickSimpleStep(s_Step, s_State, p_NowMs); break;
         }
 
@@ -1532,6 +1838,13 @@ namespace Automation {
             std::vector<Step> s_Steps;
             s_Steps.push_back(ParseStep(p_Arguments, "shoot"));
             StartJob("shoot", std::move(s_Steps), s_Now);
+            p_Result = McpToolResult{ false, JobStatusJson() };
+            return true;
+        }
+        if (p_Name == "equip_item") {
+            std::vector<Step> s_Steps;
+            s_Steps.push_back(ParseStep(p_Arguments, "equip_item"));
+            StartJob("equip_item", std::move(s_Steps), s_Now);
             p_Result = McpToolResult{ false, JobStatusJson() };
             return true;
         }
@@ -1699,7 +2012,7 @@ namespace Automation {
             },
             {
                 "name": "shoot",
-                "description": "Start an automated shooting task using injected mouse input. If the player is not holding a firearm, the task first gets the gun out automatically: it opens the inventory (Tab), equips the selected slot (Enter) and, if that is not a firearm, cycles through the inventory slots (Tab -> Right -> Enter) until a firearm is in hand (right-click alone only zooms while the gun is holstered). It then optionally aims at a target (x/y/z, actor_id, or actor_name), holds right mouse to aim (use_aim=true), settles, and clicks the left mouse button for the requested number of rounds. Without a target it fires at the current crosshair. The result reports rounds_fired and auto_equipped_weapon. After the job ends the gun stays in hand by default (auto_holster_illegal is opt-in and off by default); call holster_item or press H if you want it put away. Returns a task id; poll get_action_status.",
+                "description": "Start an automated shooting task using injected mouse input. If the player is not holding a firearm, the task first gets the gun out automatically: it opens the inventory (Tab), equips the selected slot (Enter) and, if that is not a firearm, cycles through the inventory slots (Tab -> Right -> Enter) until a firearm is in hand (right-click alone only zooms while the gun is holstered). Before firing it checks live ammo from the weapon: if the magazine is empty and reserve ammo exists, it automatically reloads (R) and waits for rounds; if the gun is completely empty it fails (or stops early with ammo_empty:true after firing some). It then optionally aims at a target (x/y/z, actor_id, or actor_name), holds right mouse to aim (use_aim=true), settles, and clicks the left mouse button for the requested number of rounds. Without a target it fires at the current crosshair. The result reports rounds_fired, rounds_requested, auto_equipped_weapon, reloads, ammo_after {in_magazine, magazine_capacity, in_pocket, ...} and ammo_empty when it ran dry mid-burst. After the job ends the gun stays in hand by default; call holster_item or press H if you want it put away. Returns a task id; poll get_action_status.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -1719,8 +2032,23 @@ namespace Automation {
                 }
             },
             {
+                "name": "equip_item",
+                "description": "Equip an item from the player's inventory by matching its title or item id, instead of blind Tab/Right/Enter cycling. Opens the inventory (Tab), equips the selected slot (Enter), and if that is not the wanted item cycles through slots (Tab -> Right -> Enter) until the held item matches 'query' (case-insensitive substring of item title or item id) and/or 'firearm': true (any gun). Returns immediately as an async task; poll get_action_status until done/failed. Success result: {equipped:true, already_equipped, attempts, item:{title, item_id, illegal, firearm, ammo...}}. If the item is not in the inventory it fails with the list of items it saw. Requires HITMAN in the foreground and an unpaused game. If a matching item is already in hand it returns done immediately. Inventory cycling takes a few seconds (about 2-5 s).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string", "description": "Case-insensitive substring of the item title or item id, e.g. 'Baller', 'ICA19', 'lockpick'. Optional if firearm=true." },
+                        "item": { "type": "string", "description": "Alias for query." },
+                        "firearm": { "type": "boolean", "description": "If true, the equipped item must be a firearm (can be combined with query). Default false." },
+                        "max_cycles": { "type": "integer", "minimum": 1, "maximum": 24, "description": "Maximum inventory slots to try before failing. Default 12." },
+                        "timeout_ms": { "type": "integer", "minimum": 100, "maximum": 180000, "description": "Overall task timeout. Default max_cycles*3000 + 6000 ms." }
+                    },
+                    "additionalProperties": false
+                }
+            },
+            {
                 "name": "run_sequence",
-                "description": "Start an asynchronous sequence of input/automation steps executed in order on the game thread. Step types: key {key, action?=press|down|up, hold_ms?}, mousemove {dx,dy} or {x,y absolute client}, mousebutton {button?, action?=click|down|up, hold_ms?, x?,y?}, mousewheel {delta}, wait {ms}, walk_xyz {x,y,z,tolerance?,run?,timeout_ms?} (reasoning-grid pathfinding, preferred), walk_to {x,y,z?,tolerance?,run?,timeout_ms?,teleport_if_stuck?} (straight line), aim_at {target...,tolerance_deg?,timeout_ms?}, shoot {target?,use_aim?,rounds?,hold_ms?,gap_ms?,aim_ms?,timeout_ms?} (a shoot step auto-draws a holstered firearm first, same as the shoot tool). This is the best way to combine movement, interaction keys, disguise, subdue and shooting into one macro. Poll get_action_status for progress/results.",
+                "description": "Start an asynchronous sequence of input/automation steps executed in order on the game thread. Step types: key {key, action?=press|down|up, hold_ms?}, mousemove {dx,dy} or {x,y absolute client}, mousebutton {button?, action?=click|down|up, hold_ms?, x?,y?}, mousewheel {delta}, wait {ms}, walk_xyz {x,y,z,tolerance?,run?,timeout_ms?} (reasoning-grid pathfinding, preferred), walk_to {x,y,z?,tolerance?,run?,timeout_ms?,teleport_if_stuck?} (straight line), aim_at {target...,tolerance_deg?,timeout_ms?}, shoot {target?,use_aim?,rounds?,hold_ms?,gap_ms?,aim_ms?,timeout_ms?} (auto-draws a holstered firearm and auto-reloads; same as the shoot tool), equip_item {query?, firearm?, max_cycles?} (equip an inventory item by name, same as the equip_item tool). This is the best way to combine movement, interaction keys, disguise, subdue and shooting into one macro. Poll get_action_status for progress/results.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {

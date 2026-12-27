@@ -12,7 +12,9 @@
 
 #include <Glacier/ZActor.h>
 #include <Glacier/ZAction.h>
+#include <Glacier/ZAIGameState.h>
 #include <Glacier/ZContentKitManager.h>
+#include <Glacier/ZContract.h>
 #include <Glacier/ZEntity.h>
 #include <Glacier/ZEntityManager.h>
 #include <Glacier/ZGameTime.h>
@@ -20,10 +22,14 @@
 #include <Glacier/ZInventory.h>
 #include <Glacier/ZItem.h>
 #include <Glacier/ZMath.h>
+#include <Glacier/ZModule.h>
 #include <Glacier/ZOutfit.h>
 #include <Glacier/ZPrimitives.h>
+#include <Glacier/Reflection.h>
+#include <Glacier/ZScene.h>
 #include <Glacier/ZSpatialEntity.h>
 #include <Glacier/ZString.h>
+#include <Glacier/ZTypeRegistry.h>
 #include <Glacier/ZGameKeywordManager.h>
 
 #include <algorithm>
@@ -1027,7 +1033,9 @@ namespace {
             std::string s_ItemId;
             bool s_Illegal = false;
             bool s_Holdable = false;
-            const bool s_Firearm = s_Ref.QueryInterface<IFirearm>() != nullptr || s_Ref.QueryInterface<IItemWeapon>() != nullptr;
+            // Only IFirearm is a gun. IItemWeapon is also implemented by melee weapons
+            // (e.g. Fiber Wire), which must NOT be treated as firearms.
+            const bool s_Firearm = s_Ref.QueryInterface<IFirearm>() != nullptr;
             if (const ZItemConfigDescriptor* s_Desc = s_Item->m_pItemConfigDescriptor) {
                 s_Title = ToStd(s_Desc->m_sTitle);
                 s_ItemId = GuidToString(s_Desc->m_ItemID);
@@ -1225,6 +1233,17 @@ namespace {
         return ItemConfigFlag(p_Desc, 0xAB);
     }
 
+    const char* AmmoTypeName(const int p_Type) {
+        switch (p_Type) {
+            case 0: return "gun"; case 1: return "revolver"; case 2: return "smg"; case 3: return "rifle";
+            case 4: return "shotgun"; case 5: return "sniper"; case 6: return "mg"; case 7: return "rpg";
+            case 8: return "fake"; case 9: return "harmless"; case 10: return "light_pistol";
+            case 11: return "dart_tranquilizer"; case 12: return "dart_emetic"; case 13: return "dart_cure";
+            case 14: return "shotgun_beanbag"; case 15: return "22lr"; case 16: return "air_pellet";
+            default: return "unknown";
+        }
+    }
+
     struct HeldItemState {
         bool m_FoundController = false;
         bool m_HasItem = false;
@@ -1235,6 +1254,7 @@ namespace {
         int m_ItemType = -1;
         bool m_Illegal = false;
         bool m_Holdable = false;
+        GameplayTools::HeldFirearmInfo m_Firearm;
     };
 
     // The item currently in the player's hand is tracked by ZCharacterSubcontrollerHands,
@@ -1286,7 +1306,19 @@ namespace {
         }
         s_Out.m_HasItem = true;
         s_Out.m_EntityId = GetEntityId(s_Ref);
-        s_Out.m_IsFirearm = s_Ref.QueryInterface<IFirearm>() != nullptr || s_Ref.QueryInterface<IItemWeapon>() != nullptr;
+        s_Out.m_IsFirearm = s_Ref.QueryInterface<IFirearm>() != nullptr;
+        if (IFirearm* s_Firearm = s_Ref.QueryInterface<IFirearm>()) {
+            GameplayTools::HeldFirearmInfo& s_Ammo = s_Out.m_Firearm;
+            s_Ammo.m_Valid = true;
+            s_Ammo.m_BulletsInMagazine = static_cast<int>(s_Firearm->GetBulletsInMagazine());
+            s_Ammo.m_MagazineCapacity = static_cast<int>(s_Firearm->GetMagazineCapacity());
+            s_Ammo.m_AmmoType = static_cast<int>(s_Firearm->GetAmmoType());
+            s_Ammo.m_InfiniteAmmo = s_Hitman->IsInfiniteAmmoEnabled();
+            const TEntityRef<IFirearm> s_FirearmRef(s_Ref);
+            if (s_FirearmRef) {
+                s_Ammo.m_AmmoInPocket = static_cast<int>(s_Hitman->GetAmmoInPocketFor(s_FirearmRef));
+            }
+        }
         if (const ZItemConfigDescriptor* s_Desc = s_Item->m_pItemConfigDescriptor) {
             s_Out.m_Title = ToStd(s_Desc->m_sTitle);
             s_Out.m_ItemId = GuidToString(s_Desc->m_ItemID);
@@ -1297,11 +1329,25 @@ namespace {
         return s_Out;
     }
 
+    nlohmann::json AmmoJson(const GameplayTools::HeldFirearmInfo& p_Firearm) {
+        if (!p_Firearm.m_Valid) {
+            return nullptr;
+        }
+        return {
+            { "in_magazine", p_Firearm.m_BulletsInMagazine },
+            { "magazine_capacity", p_Firearm.m_MagazineCapacity },
+            { "in_pocket", p_Firearm.m_AmmoInPocket },
+            { "ammo_type", p_Firearm.m_AmmoType },
+            { "ammo_type_name", AmmoTypeName(p_Firearm.m_AmmoType) },
+            { "infinite_ammo", p_Firearm.m_InfiniteAmmo }
+        };
+    }
+
     nlohmann::json HeldItemJson(const HeldItemState& p_State) {
         if (!p_State.m_HasItem) {
             return nullptr;
         }
-        return {
+        nlohmann::json s_Json = {
             { "id", std::to_string(p_State.m_EntityId) },
             { "title", p_State.m_Title },
             { "item_id", p_State.m_ItemId },
@@ -1310,6 +1356,10 @@ namespace {
             { "holdable", p_State.m_Holdable },
             { "firearm", p_State.m_IsFirearm }
         };
+        if (p_State.m_IsFirearm) {
+            s_Json["ammo"] = AmmoJson(p_State.m_Firearm);
+        }
+        return s_Json;
     }
 
     // Auto-holster (ini: [general] auto_holster_illegal, opt-in, default false): when an
@@ -1363,12 +1413,511 @@ namespace {
         s_Result["held_item"] = HeldItemJson(s_Held);
         s_Result["holding_illegal_item"] = s_Held.m_HasItem && s_Held.m_Illegal;
         s_Result["holding_firearm"] = s_Held.m_HasItem && s_Held.m_IsFirearm;
+        s_Result["ammo"] = s_Held.m_IsFirearm ? AmmoJson(s_Held.m_Firearm) : nullptr;
         s_Result["auto_holster_illegal"] = g_AutoHolsterIllegal.load(std::memory_order_relaxed);
+        if (s_Held.m_HasItem && s_Held.m_Firearm.m_Valid && s_Held.m_Firearm.m_BulletsInMagazine <= 0) {
+            if (s_Held.m_Firearm.m_InfiniteAmmo || s_Held.m_Firearm.m_AmmoInPocket > 0) {
+                s_Result["ammo_hint"] = "The firearm in hand is empty. Call reload (presses R) and wait ~2-3 seconds before shooting; shoot also reloads automatically when it has reserve ammo.";
+            }
+            else {
+                s_Result["ammo_hint"] = "The firearm in hand is completely empty (0 in the magazine, 0 in reserve). Equip another weapon with equip_item.";
+            }
+        }
         if (s_Held.m_HasItem && s_Held.m_Illegal) {
             s_Result["hint"] = "You are holding an ILLEGAL item (red HUD badge). If you do not need it in hand right now, holster it with holster_item or press H - holding it visibly can get you spotted/trespassed. If auto_holster_illegal=true is enabled in hitmanmcp.ini the mod also holsters illegal items automatically when idle or walking (not while aiming/shooting/run_sequence); it is off by default.";
         }
         else if (s_Held.m_HasItem) {
             s_Result["hint"] = "The item in hand is not illegal. Use holster_item (or press H) to put it away.";
+        }
+        return s_Result;
+    }
+
+    nlohmann::json ToolReload(const nlohmann::json&) {
+        const HeldItemState s_Held = ReadHeldItem();
+        nlohmann::json s_Result = {
+            { "ok", false },
+            { "action", "reload" },
+            { "item", HeldItemJson(s_Held) }
+        };
+        if (!s_Held.m_HasItem || !s_Held.m_Firearm.m_Valid) {
+            s_Result["error"] = "no_firearm_in_hand";
+            s_Result["hint"] = "No firearm is in hand. Equip a firearm first (equip_item with firearm=true, or just call shoot which auto-draws one).";
+            return s_Result;
+        }
+        const GameplayTools::HeldFirearmInfo& s_Ammo = s_Held.m_Firearm;
+        s_Result["ammo_before"] = AmmoJson(s_Ammo);
+        if (s_Ammo.m_MagazineCapacity > 0 && s_Ammo.m_BulletsInMagazine >= s_Ammo.m_MagazineCapacity) {
+            s_Result["ok"] = true;
+            s_Result["reloaded"] = false;
+            s_Result["reason"] = "magazine_full";
+            s_Result["hint"] = "The magazine is already full; no reload is needed.";
+            return s_Result;
+        }
+        if (!s_Ammo.m_InfiniteAmmo && s_Ammo.m_AmmoInPocket <= 0) {
+            s_Result["error"] = "no_reserve_ammo";
+            s_Result["hint"] = "No reserve ammo is left in the pocket for this weapon. Equip another weapon with equip_item.";
+            return s_Result;
+        }
+        if (!InputTools::EnsureForeground(true)) {
+            return InputTools::NotForegroundResult({ { "action", "reload" }, { "item", HeldItemJson(s_Held) }, { "ammo_before", AmmoJson(s_Ammo) } });
+        }
+        const bool s_Sent = InputTools::InjectKeyTap("r", 120, true);
+        s_Result["ok"] = s_Sent;
+        s_Result["reload_started"] = s_Sent;
+        s_Result["key"] = "r";
+        s_Result["hint"] = "Pressed R to reload. The reload animation takes a moment; wait about 2-3 seconds and call get_player_inventory (or get_situation) to confirm ammo.in_magazine increased before shooting.";
+        return s_Result;
+    }
+
+    const char* StageNameSimple(const ESceneLoadingStage p_Stage) {
+        switch (p_Stage) {
+            case ESceneLoadingStage::eLoading_Start: return "start";
+            case ESceneLoadingStage::eLoading_SceneStopped: return "scene_stopped";
+            case ESceneLoadingStage::eLoading_SceneDeleted: return "scene_deleted";
+            case ESceneLoadingStage::eLoading_AssetsLoaded: return "assets_loaded";
+            case ESceneLoadingStage::eLoading_SceneAllocated: return "scene_allocated";
+            case ESceneLoadingStage::eLoading_SceneStarted: return "scene_started";
+            case ESceneLoadingStage::eLoading_ScenePrecaching: return "scene_precaching";
+            case ESceneLoadingStage::eLoading_SceneActivated: return "scene_activated";
+            case ESceneLoadingStage::eLoading_ScenePlaying: return "playing";
+            default: return "unknown";
+        }
+    }
+
+    // The SDK's ZAIGameState has fields for tension/attention floats, but on build 3.300.1.0
+    // those read as stale/garbage values (tension stays 0 even while the HUD shows
+    // SEARCHING/HUNTED). The boolean flags at +0xC0 and the alert actor counters do track the
+    // live game, so the status below is derived from those instead of the float fields.
+    const char* SituationStatus(const ZAIGameState& p_State) {
+        const SActorCounts& s_Counts = p_State.m_actorCounts;
+        if (s_Counts.m_nEnemiesIsEngaged >= 2 || s_Counts.m_nEnemiesInCombat >= 2) {
+            return "hunted"; // guards are actively hunting/engaging (may include open combat)
+        }
+        if (s_Counts.m_nEnemiesIsAlerted > 0 || s_Counts.m_nEnemiesIsAlertedArmed > 0 ||
+            s_Counts.m_nEnemiesIsEngaged > 0 || s_Counts.m_nEnemiesInCombat > 0) {
+            return "searching"; // guards are alerted/searching
+        }
+        if (p_State.m_bHitmanInVision && (p_State.m_bDisguiseBroken || p_State.m_bDisguiseSuspicious || p_State.m_bDisguiseBeingInvestigated)) {
+            return "compromised";
+        }
+        if (p_State.m_bTrespassing && p_State.m_bHitmanTrespassingSpotted) {
+            return "trespassing_spotted";
+        }
+        if (p_State.m_bTrespassing) {
+            return "trespassing";
+        }
+        if (p_State.m_bDisguiseBroken || p_State.m_bDisguiseSuspicious || p_State.m_bDisguiseBeingInvestigated) {
+            return "suspicious";
+        }
+        return "clear";
+    }
+
+    nlohmann::json AiStateJson(const ZAIGameState& p_State) {
+        return {
+            { "status", SituationStatus(p_State) },
+            { "trespassing", static_cast<bool>(p_State.m_bTrespassing) },
+            { "trespassing_spotted", static_cast<bool>(p_State.m_bHitmanTrespassingSpotted) },
+            { "in_disguise", static_cast<bool>(p_State.m_bInDisguise) },
+            { "in_disguise_zone", static_cast<bool>(p_State.m_bInDisguiseZone) },
+            { "disguise_compromised", static_cast<bool>(p_State.m_bDisguiseBroken || p_State.m_bDisguiseSuspicious || p_State.m_bDisguiseDirty || p_State.m_bDisguiseBeingInvestigated) },
+            { "disguise_broken", static_cast<bool>(p_State.m_bDisguiseBroken) },
+            { "disguise_suspicious", static_cast<bool>(p_State.m_bDisguiseSuspicious) },
+            { "disguise_dirty", static_cast<bool>(p_State.m_bDisguiseDirty) },
+            { "disguise_being_investigated", static_cast<bool>(p_State.m_bDisguiseBeingInvestigated) },
+            { "disguise_health", p_State.m_fDisguiseHealth },
+            { "holding_illegal_weapon", static_cast<bool>(p_State.m_bHoldingIllegalWeapon01 || p_State.m_bHoldingIllegalWeapon02) },
+            { "body_found", static_cast<bool>(p_State.m_bBodyFound || p_State.m_bBodyFoundPacify || p_State.m_bBodyFoundMurder || p_State.m_bDeadBodySeen || p_State.m_bDeadBodySeenMurder) },
+            { "dead_body_seen", static_cast<bool>(p_State.m_bDeadBodySeen || p_State.m_bDeadBodySeenMurder) },
+            { "hitman_in_vision", static_cast<bool>(p_State.m_bHitmanInVision) },
+            { "npc_question", static_cast<bool>(p_State.m_bNPCHasQuestionMark) },
+            { "npc_exclamation", static_cast<bool>(p_State.m_bNPCHasExclamationMark) },
+            { "npc_white_dot", static_cast<bool>(p_State.m_bNPCHasWhiteDot) },
+            { "attention_osd_visible", static_cast<bool>(p_State.m_bAttentionOSDVisible) },
+            { "being_frisked", static_cast<bool>(p_State.m_bBeingFrisked) },
+            { "frisk_failed", static_cast<bool>(p_State.m_bFriskFailed) },
+            { "counts", {
+                { "enemies_alerted", p_State.m_actorCounts.m_nEnemiesIsAlerted },
+                { "enemies_alerted_armed", p_State.m_actorCounts.m_nEnemiesIsAlertedArmed },
+                { "enemies_engaged", p_State.m_actorCounts.m_nEnemiesIsEngaged },
+                { "enemies_in_combat", p_State.m_actorCounts.m_nEnemiesInCombat }
+            } }
+        };
+    }
+
+    std::string DescribeClassType(const char* p_Name) {
+        if (!Globals::TypeRegistry || !*Globals::TypeRegistry) {
+            return "no type registry";
+        }
+        const STypeID* s_Id = (*Globals::TypeRegistry)->GetTypeID(ZString(std::string_view(p_Name)));
+        if (!s_Id) {
+            return "type not found";
+        }
+        const IType* s_Type = s_Id->GetTypeInfo();
+        if (!s_Type) {
+            return "no type info";
+        }
+        std::string s_Out = std::string("size=") + std::to_string(s_Type->m_nTypeSize) + " class=" + (s_Type->IsClass() ? "1" : "0");
+        if (!s_Type->IsClass()) {
+            return s_Out;
+        }
+        const auto* s_Class = reinterpret_cast<const IClassType*>(s_Type);
+        s_Out += " props=" + std::to_string(s_Class->m_nProperties) + ": ";
+        for (uint16 i = 0; i < s_Class->m_nProperties && i < 64; ++i) {
+            const SNamedPropertyInfo& s_Prop = s_Class->m_pProperties[i];
+            if (i > 0) s_Out += ", ";
+            s_Out += s_Prop.m_pszPropertyName ? s_Prop.m_pszPropertyName : "?";
+            const STypeID* s_PropType = s_Prop.m_propertyInfo.m_Type;
+            const IType* s_PropInfo = s_PropType ? s_PropType->GetTypeInfo() : nullptr;
+            s_Out += ":";
+            s_Out += (s_PropInfo && s_PropInfo->pszTypeName) ? s_PropInfo->pszTypeName : "?";
+        }
+        return s_Out;
+    }
+
+    std::string HexWords(const void* p_Ptr, const size_t p_MaxBytes) {
+        if (!p_Ptr || !IsReadableMemoryRange(p_Ptr, p_MaxBytes)) {
+            return "unreadable";
+        }
+        const auto* s_Bytes = static_cast<const uint8_t*>(p_Ptr);
+        std::string s_Out;
+        char s_Buffer[16]{};
+        for (size_t i = 0; i + 4 <= p_MaxBytes; i += 4) {
+            uint32_t s_Word = 0;
+            std::memcpy(&s_Word, s_Bytes + i, sizeof(s_Word));
+            std::snprintf(s_Buffer, sizeof(s_Buffer), "%s%08x", i == 0 ? "" : " ", s_Word);
+            s_Out += s_Buffer;
+        }
+        return s_Out;
+    }
+
+    // ZContractObjective (vtable index 11, sub_140953EC0) returns the live objective state:
+    // 0 = IN_PROGRESS, 1 = COMPLETED, 2 = FAILED. Confirmed against HITMAN3.exe IDA database.
+    int ReadObjectiveStateValue(const void* p_Ptr) {
+        if (!p_Ptr || !IsReadableMemoryRange(p_Ptr, 0x1E8)) {
+            return -1;
+        }
+        void* const* s_Vtable = nullptr;
+        std::memcpy(&s_Vtable, p_Ptr, sizeof(s_Vtable));
+        if (!s_Vtable || !IsReadableMemoryRange(s_Vtable, 12 * sizeof(void*))) {
+            return -1;
+        }
+        using StateFn = int (*)(void*);
+        StateFn s_Fn = nullptr;
+        std::memcpy(&s_Fn, &s_Vtable[11], sizeof(s_Fn));
+        if (!s_Fn) {
+            return -1;
+        }
+        const int s_Value = s_Fn(const_cast<void*>(p_Ptr));
+        return (s_Value >= 0 && s_Value <= 2) ? s_Value : -1;
+    }
+
+    std::string ReadZStringAt(const void* p_Base, const size_t p_Offset) {
+        if (!p_Base || !IsReadableMemoryRange(p_Base, p_Offset + 16)) {
+            return {};
+        }
+        const auto* s_Bytes = static_cast<const uint8_t*>(p_Base) + p_Offset;
+        uint32_t s_LengthAndFlags = 0;
+        uint64_t s_Chars = 0;
+        std::memcpy(&s_LengthAndFlags, s_Bytes, sizeof(s_LengthAndFlags));
+        std::memcpy(&s_Chars, s_Bytes + 8, sizeof(s_Chars));
+        const size_t s_Length = s_LengthAndFlags & 0x3FFFFFFFu;
+        if (s_Length == 0 || s_Length > 1024 || s_Chars == 0 || !IsReadableMemoryRange(reinterpret_cast<const void*>(s_Chars), s_Length)) {
+            return {};
+        }
+        return std::string(reinterpret_cast<const char*>(s_Chars), s_Length);
+    }
+
+    nlohmann::json ToolGetSituation(const nlohmann::json& p_Args) {
+        const bool s_IncludeActors = ToolArgs::Bool(p_Args, "include_actors", false, true);
+        const bool s_IncludeItems = ToolArgs::Bool(p_Args, "include_items", false, true);
+        const bool s_Debug = ToolArgs::Bool(p_Args, "debug", false, false);
+        const double s_Radius = ToolArgs::Number(p_Args, "radius", false, 12.0);
+        if (s_Radius < 1.0 || s_Radius > 50.0) {
+            throw ToolArgs::Error("Argument 'radius' must be between 1 and 50 metres.");
+        }
+        const int s_ActorLimit = static_cast<int>(ToolArgs::ClampedInt(p_Args, "actor_limit", 6, 0, 30));
+        const int s_ItemLimit = static_cast<int>(ToolArgs::ClampedInt(p_Args, "item_limit", 6, 0, 30));
+
+        IModSDK* s_Sdk = SDK();
+        const TEntityRef<ZHitman5> s_Local = s_Sdk ? s_Sdk->GetLocalPlayer() : TEntityRef<ZHitman5>{};
+        if (!s_Local || !s_Local.m_pInterfaceRef) {
+            return {
+                { "ok", false },
+                { "error", "no_local_player" },
+                { "hint", "No local player is present right now (main menu, loading, or no mission). Call get_state and wait until player_present is true." }
+            };
+        }
+        ZHitman5* s_Hitman = s_Local.m_pInterfaceRef;
+
+        nlohmann::json s_Result = { { "ok", true } };
+
+        nlohmann::json s_Scene = { { "loaded", false }, { "in_gameplay", false } };
+        if (Globals::Hitman5Module && Globals::Hitman5Module->m_pEntitySceneContext) {
+            ZEntitySceneContext* s_Context = Globals::Hitman5Module->m_pEntitySceneContext;
+            const ESceneLoadingStage s_Stage = s_Context->m_LoadingStage;
+            s_Scene["loaded"] = static_cast<bool>(s_Context->m_pScene);
+            s_Scene["stage_name"] = StageNameSimple(s_Stage);
+            s_Scene["in_gameplay"] = s_Stage == ESceneLoadingStage::eLoading_ScenePlaying;
+            s_Scene["resource"] = ToStd(s_Context->m_SceneInitParameters.m_SceneResource);
+        }
+        if (Globals::GameTimeManager) {
+            s_Scene["paused"] = Globals::GameTimeManager->m_bPaused;
+        }
+        s_Result["scene"] = std::move(s_Scene);
+
+        nlohmann::json s_Player = { { "outfit", PlayerOutfitJson() } };
+        if (const std::optional<SVector3> s_Pos = TryGetPlayerPosition()) {
+            s_Player["position"] = Vec3Json(*s_Pos);
+        }
+        if (s_Hitman->m_pHealth) {
+            s_Player["hp"] = s_Hitman->m_pHealth->m_fHitPoints.Get();
+            s_Player["max_hp"] = s_Hitman->m_pHealth->m_fMaxHitPoints.Get();
+        }
+        const HeldItemState s_Held = ReadHeldItem();
+        s_Player["held_item"] = HeldItemJson(s_Held);
+        s_Player["holding_illegal_item"] = s_Held.m_HasItem && s_Held.m_Illegal;
+        s_Player["holding_firearm"] = s_Held.m_HasItem && s_Held.m_IsFirearm;
+        s_Player["ammo"] = s_Held.m_IsFirearm ? AmmoJson(s_Held.m_Firearm) : nullptr;
+        s_Player["auto_holster_illegal"] = g_AutoHolsterIllegal.load(std::memory_order_relaxed);
+        s_Result["player"] = std::move(s_Player);
+
+        if (Globals::GameStatsManager) {
+            const ZGameStatsManager* s_Stats = Globals::GameStatsManager;
+            s_Result["alerts"] = AiStateJson(s_Stats->m_gameState);
+            if (s_Debug) {
+                s_Result["alerts_debug"] = {
+                    { "m_gameState", AiStateJson(s_Stats->m_gameState) },
+                    { "m_gameState2", AiStateJson(s_Stats->m_gameState2) },
+                    { "m_gameState3", AiStateJson(s_Stats->m_gameState3) },
+                    { "m_oldGameState", AiStateJson(s_Stats->m_oldGameState) },
+                    { "m_gameState5", AiStateJson(s_Stats->m_gameState5) }
+                };
+                nlohmann::json s_Types = nlohmann::json::object();
+                for (const char* s_TypeName : { "IContractObjective", "ZContractObjective", "ZContractObjectiveStateMachine", "ZContractEvaluationContext", "ZGameStatsManager" }) {
+                    s_Types[s_TypeName] = DescribeClassType(s_TypeName);
+                }
+                s_Result["debug_types"] = std::move(s_Types);
+                nlohmann::json s_Objectives = nlohmann::json::array();
+                if (Globals::ContractsManager) {
+                    const auto& s_List = Globals::ContractsManager->m_contractContext.m_aObjectives;
+                    for (size_t i = 0; i < s_List.size() && i < 16; ++i) {
+                        const void* s_Ptr = s_List[i];
+                        nlohmann::json s_ObjJson = {
+                            { "index", static_cast<int>(i) },
+                            { "ptr", reinterpret_cast<uintptr_t>(s_Ptr) },
+                            { "words64", HexWords(s_Ptr, 0x40) }
+                        };
+                        if (s_Ptr && IsReadableMemoryRange(s_Ptr, 0x1E8)) {
+                            const auto* s_ObjBytes = static_cast<const uint8_t*>(s_Ptr);
+                            uint32_t s_Word204 = 0, s_Word240 = 0, s_Word472 = 0, s_Word476 = 0, s_Word484 = 0;
+                            std::memcpy(&s_Word204, s_ObjBytes + 204, 4);
+                            std::memcpy(&s_Word240, s_ObjBytes + 240, 4);
+                            std::memcpy(&s_Word472, s_ObjBytes + 472, 4);
+                            std::memcpy(&s_Word476, s_ObjBytes + 476, 4);
+                            std::memcpy(&s_Word484, s_ObjBytes + 484, 4);
+                            s_ObjJson["u32_204"] = s_Word204;
+                            s_ObjJson["u32_240"] = s_Word240;
+                            s_ObjJson["u32_472"] = s_Word472;
+                            s_ObjJson["u32_476"] = s_Word476;
+                            s_ObjJson["u32_484"] = s_Word484;
+                            s_ObjJson["state_vtable11"] = ReadObjectiveStateValue(s_Ptr);
+                            s_ObjJson["byte_296"] = static_cast<int>(s_ObjBytes[296]);
+                            s_ObjJson["byte_297"] = static_cast<int>(s_ObjBytes[297]);
+                            s_ObjJson["byte_298"] = static_cast<int>(s_ObjBytes[298]);
+                            nlohmann::json s_Strings = nlohmann::json::object();
+                            for (const size_t s_Off : { 128u, 248u, 264u, 280u, 304u, 320u, 336u, 352u, 368u, 384u, 424u }) {
+                                const std::string s_Text = ReadZStringAt(s_Ptr, s_Off);
+                                if (!s_Text.empty()) {
+                                    s_Strings[std::to_string(s_Off)] = s_Text;
+                                }
+                            }
+                            s_ObjJson["strings"] = std::move(s_Strings);
+                        }
+                        s_Objectives.push_back(std::move(s_ObjJson));
+                    }
+                }
+                s_Result["debug_objectives"] = std::move(s_Objectives);
+                s_Result["debug_ai_words"] = HexWords(&s_Stats->m_gameState, 0xD0);
+            }
+        }
+        else {
+            s_Result["alerts"] = nullptr;
+        }
+
+        {
+            nlohmann::json s_List = nlohmann::json::array();
+            int s_Total = 0;
+            int s_Completed = 0;
+            int s_Failed = 0;
+            if (Globals::ContractsManager) {
+                const auto& s_Objectives = Globals::ContractsManager->m_contractContext.m_aObjectives;
+                for (size_t i = 0; i < s_Objectives.size() && i < 32; ++i) {
+                    const void* s_Ptr = s_Objectives[i];
+                    ++s_Total;
+                    const int s_State = ReadObjectiveStateValue(s_Ptr);
+                    if (s_State == 1) ++s_Completed;
+                    else if (s_State == 2) ++s_Failed;
+                    int s_CategoryValue = -1;
+                    if (s_Ptr && IsReadableMemoryRange(s_Ptr, 0x130)) {
+                        const auto* s_Bytes = static_cast<const uint8_t*>(s_Ptr);
+                        std::memcpy(&s_CategoryValue, s_Bytes + 240, sizeof(s_CategoryValue));
+                    }
+                    const char* s_StateName = s_State == 1 ? "completed" : (s_State == 2 ? "failed" : (s_State == 0 ? "in_progress" : "unknown"));
+                    const char* s_CategoryName = s_CategoryValue == 0 ? "primary" : (s_CategoryValue == 1 ? "secondary" : (s_CategoryValue == 2 ? "condition" : "unknown"));
+                    nlohmann::json s_Obj = {
+                        { "index", static_cast<int>(i) },
+                        { "category", s_CategoryName },
+                        { "state", s_StateName },
+                        { "state_value", s_State },
+                        { "completed", s_State == 1 },
+                        { "failed", s_State == 2 }
+                    };
+                    const std::string s_Event = ReadZStringAt(s_Ptr, 304);
+                    if (!s_Event.empty()) {
+                        s_Obj["event"] = s_Event;
+                    }
+                    s_List.push_back(std::move(s_Obj));
+                }
+            }
+            s_Result["objectives"] = {
+                { "total", s_Total },
+                { "completed", s_Completed },
+                { "failed", s_Failed },
+                { "all_completed", s_Total > 0 && s_Completed == s_Total },
+                { "list", std::move(s_List) }
+            };
+        }
+
+        const std::optional<SVector3> s_PlayerPos = TryGetPlayerPosition();
+        nlohmann::json s_Nearby = {
+            { "radius", s_Radius },
+            { "actors", nlohmann::json::array() },
+            { "items", nlohmann::json::array() }
+        };
+        int s_LivingActors = 0;
+        int s_LivingGuards = 0;
+        int s_TargetsAlive = 0;
+
+        if (s_IncludeActors) {
+            const std::vector<NearbyActor> s_Actors = CollectActiveActors(s_PlayerPos);
+            struct ActorEntry { double m_Distance; size_t m_Index; };
+            std::vector<ActorEntry> s_Near;
+            for (size_t i = 0; i < s_Actors.size(); ++i) {
+                const NearbyActor& s_Actor = s_Actors[i];
+                if (s_Actor.m_IsTarget && s_Actor.m_Alive) {
+                    ++s_TargetsAlive;
+                }
+                if (!s_Actor.m_Alive || !s_PlayerPos.has_value() || s_Actor.m_PlayerDistance > s_Radius) {
+                    continue;
+                }
+                ++s_LivingActors;
+                if (s_Actor.m_IsGuard) {
+                    ++s_LivingGuards;
+                }
+                s_Near.push_back({ s_Actor.m_PlayerDistance, i });
+            }
+            std::sort(s_Near.begin(), s_Near.end(), [](const ActorEntry& p_A, const ActorEntry& p_B) { return p_A.m_Distance < p_B.m_Distance; });
+            for (const ActorEntry& s_Entry : s_Near) {
+                if (static_cast<int>(s_Nearby["actors"].size()) >= s_ActorLimit) {
+                    break;
+                }
+                const NearbyActor& s_Actor = s_Actors[s_Entry.m_Index];
+                s_Nearby["actors"].push_back({
+                    { "id", std::to_string(GetActorEntityId(s_Actor.m_Actor)) },
+                    { "name", s_Actor.m_Name },
+                    { "distance", s_Actor.m_PlayerDistance },
+                    { "outfit", s_Actor.m_OutfitTitle },
+                    { "is_guard", s_Actor.m_IsGuard },
+                    { "is_target", s_Actor.m_IsTarget },
+                    { "pacified", s_Actor.m_Actor->IsPacified() }
+                });
+            }
+        }
+        s_Nearby["living_actors_within_radius"] = s_LivingActors;
+        s_Nearby["living_guards_within_radius"] = s_LivingGuards;
+        s_Nearby["targets_alive"] = s_TargetsAlive;
+
+        if (s_IncludeItems && Globals::EntityManager && s_PlayerPos.has_value()) {
+            struct ItemEntry { double m_Distance; nlohmann::json m_Json; };
+            std::vector<ItemEntry> s_Items;
+            for (const auto& s_Pair : Globals::EntityManager->m_Entities) {
+                const ZEntityRef& s_Ref = s_Pair.second;
+                if (!s_Ref) {
+                    continue;
+                }
+                ZHM5Item* s_Item = s_Ref.QueryInterface<ZHM5Item>();
+                if (!s_Item || s_Item->m_pOwner) {
+                    continue;
+                }
+                SVector3 s_ItemPos{};
+                if (!GetEntityPosition(s_Ref, s_ItemPos)) {
+                    continue;
+                }
+                const double s_Distance = Distance3D(s_ItemPos, *s_PlayerPos);
+                if (s_Distance > s_Radius) {
+                    continue;
+                }
+                std::string s_Title;
+                std::string s_ItemId;
+                bool s_Illegal = false;
+                if (const ZItemConfigDescriptor* s_Desc = s_Item->m_pItemConfigDescriptor) {
+                    s_Title = ToStd(s_Desc->m_sTitle);
+                    s_ItemId = GuidToString(s_Desc->m_ItemID);
+                    s_Illegal = IsItemIllegal(s_Desc);
+                }
+                s_Items.push_back({ s_Distance, {
+                    { "id", std::to_string(GetEntityId(s_Ref)) },
+                    { "title", s_Title },
+                    { "item_id", s_ItemId },
+                    { "distance", s_Distance },
+                    { "position", Vec3Json(s_ItemPos) },
+                    { "illegal", s_Illegal },
+                    { "firearm", s_Ref.QueryInterface<IFirearm>() != nullptr }
+                } });
+            }
+            std::sort(s_Items.begin(), s_Items.end(), [](const ItemEntry& p_A, const ItemEntry& p_B) { return p_A.m_Distance < p_B.m_Distance; });
+            for (const ItemEntry& s_Entry : s_Items) {
+                if (static_cast<int>(s_Nearby["items"].size()) >= s_ItemLimit) {
+                    break;
+                }
+                s_Nearby["items"].push_back(s_Entry.m_Json);
+            }
+        }
+        s_Result["nearby"] = std::move(s_Nearby);
+
+        nlohmann::json s_Hints = nlohmann::json::array();
+        if (s_Held.m_HasItem && s_Held.m_Illegal) {
+            s_Hints.push_back("You are holding an ILLEGAL item (red HUD badge). Holster it with holster_item (H) unless you need it right now - holding it visibly can get you spotted or trespassed.");
+        }
+        if (s_Held.m_Firearm.m_Valid && s_Held.m_Firearm.m_BulletsInMagazine <= 0) {
+            if (s_Held.m_Firearm.m_InfiniteAmmo || s_Held.m_Firearm.m_AmmoInPocket > 0) {
+                s_Hints.push_back("Your firearm is empty: call reload (R) and wait ~2-3 s before shooting; shoot also reloads automatically.");
+            }
+            else {
+                s_Hints.push_back("Your firearm is completely empty (no magazine, no reserve ammo). Equip another weapon with equip_item.");
+            }
+        }
+        if (Globals::GameStatsManager) {
+            const ZAIGameState& s_State = Globals::GameStatsManager->m_gameState;
+            const std::string s_Status = SituationStatus(s_State);
+            if (s_Status == "hunted") {
+                s_Hints.push_back("HUNTED/COMBAT: guards are actively hunting or engaging you. Fight back (shoot), take cover, or break line of sight; staying in the open will get you killed.");
+            }
+            else if (s_Status == "searching") {
+                s_Hints.push_back("Guards are alerted and searching for you. Leave the area, break line of sight, or change into a matching outfit before they confront you.");
+            }
+            else if (s_Status == "compromised") {
+                s_Hints.push_back("You are being seen doing something illegal / your disguise is compromised. Break line of sight or leave quickly before guards confront you.");
+            }
+            else if (s_Status == "trespassing_spotted" || s_Status == "trespassing") {
+                s_Hints.push_back("TRESPASSING: your current outfit is not allowed here. Leave the restricted area or get an outfit people wear there (get_area_intel lists nearby outfits).");
+            }
+        }
+        if (s_Result["objectives"]["all_completed"].get<bool>()) {
+            s_Hints.push_back("All contract objectives are completed - leave the mission area / reach an exit to finish, unless you still want to explore for a better rating.");
+        }
+        if (!s_Hints.empty()) {
+            s_Result["hints"] = std::move(s_Hints);
         }
         return s_Result;
     }
@@ -1388,12 +1937,37 @@ namespace {
         { "revive_actor", &ToolReviveActor },
         { "list_items", &ToolListItems },
         { "list_actions", &ToolListActions },
+        { "get_situation", &ToolGetSituation },
         { "get_player_inventory", &ToolGetPlayerInventory },
+        { "reload", &ToolReload },
         { "holster_item", &ToolHolsterItem }
     };
 }
 
 namespace GameplayTools {
+    HeldItemInfo GetHeldItemInfo() {
+        const HeldItemState s_Held = ReadHeldItem();
+        HeldItemInfo s_Info;
+        s_Info.m_HasItem = s_Held.m_HasItem;
+        s_Info.m_IsFirearm = s_Held.m_IsFirearm;
+        s_Info.m_Illegal = s_Held.m_Illegal;
+        s_Info.m_Title = s_Held.m_Title;
+        s_Info.m_ItemId = s_Held.m_ItemId;
+        return s_Info;
+    }
+
+    HeldFirearmInfo GetHeldFirearmInfo() {
+        return ReadHeldItem().m_Firearm;
+    }
+
+    nlohmann::json GetHeldItemJson() {
+        return HeldItemJson(ReadHeldItem());
+    }
+
+    nlohmann::json GetHeldFirearmAmmoJson() {
+        return AmmoJson(ReadHeldItem().m_Firearm);
+    }
+
     bool IsHoldingFirearm() {
         const HeldItemState s_Held = ReadHeldItem();
         return s_Held.m_HasItem && s_Held.m_IsFirearm;
@@ -1462,7 +2036,7 @@ namespace GameplayTools {
             return;
         }
         const std::string s_Job = Automation::ActiveJobName();
-        if (s_Job == "shoot" || s_Job == "aim_at" || s_Job == "run_sequence") {
+        if (s_Job == "shoot" || s_Job == "aim_at" || s_Job == "run_sequence" || s_Job == "equip_item") {
             return;
         }
         if (!InputTools::InjectKeyTap("h", 120, true)) {
@@ -1487,7 +2061,8 @@ namespace GameplayTools {
     }
 
     nlohmann::json ListTools() {
-        return nlohmann::json::parse(R"JSON([
+        // Split into two parse calls: MSVC truncates a single string literal at 16380 chars.
+        nlohmann::json s_Tools = nlohmann::json::parse(R"JSON([
             {
                 "name": "list_outfits",
                 "description": "List outfit/disguise kits loaded in the current scene (from the content kit manager). Filter by 'query' substring against common name, title, or GUID. Each entry reports id/name/title, whether it is available as a hero disguise, AI category (Guard/Crew/Waiter/Security/Bodyguard/...), outfit type, authority/weapons-allowed flags, a coarse 'access_hint' describing where the outfit is usually legal, and per-charset variation counts. The real legality is enforced by the game's trespass zones; get_area_intel tells you which outfits people wear around you. Use with set_disguise.",
@@ -1623,10 +2198,38 @@ namespace GameplayTools {
                     },
                     "additionalProperties": false
                 }
+            }
+        ])JSON");
+
+        const nlohmann::json s_MoreTools = nlohmann::json::parse(R"JSON([
+            {
+                "name": "get_situation",
+                "description": "Compact one-call situation snapshot for decision making - prefer this over calling get_state/get_player/get_player_inventory/get_actors separately. Returns: scene (stage_name, resource, paused); player (position, hp/max_hp, outfit, held_item with ammo, holding_illegal_item, holding_firearm, auto_holster_illegal); live 'alerts' from the game's AI state (status: clear/trespassing/suspicious/searching/alerted/compromised/hunted/arrest/combat, tension, trespassing_spotted, disguise_compromised, body_found, hitman_in_vision, npc question/exclamation marks, enemies alerted/engaged/in combat counts); live 'objectives' (total/completed/failed/all_completed and a list with index, category primary/secondary/condition, state in_progress/completed/failed, event); nearby (nearest living actors with distance/outfit/is_guard/is_target/pacified, nearest unowned items with position/illegal/firearm, counts); and short hints. 'alerts.status' is derived from live flags/counters (clear, trespassing, trespassing_spotted, suspicious, compromised, searching, hunted) - 'hunted' means guards are actively hunting/engaging, possibly open combat. Use a screenshot for exact HUD text/geometry/prompts. Use radius/actor_limit/item_limit to keep output small.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "radius": { "type": "number", "minimum": 1, "maximum": 50, "description": "Radius in metres for nearby actors/items. Default 12." },
+                        "actor_limit": { "type": "integer", "minimum": 0, "maximum": 30, "description": "Max nearby actors to list (nearest first). Default 6; 0 hides actors." },
+                        "item_limit": { "type": "integer", "minimum": 0, "maximum": 30, "description": "Max nearby unowned items to list (nearest first). Default 6; 0 hides items." },
+                        "include_actors": { "type": "boolean", "description": "Include nearby living actors. Default true." },
+                        "include_items": { "type": "boolean", "description": "Include nearby unowned items. Default true." },
+                        "debug": { "type": "boolean", "description": "Include all internal AI state snapshots for debugging. Default false." }
+                    },
+                    "additionalProperties": false
+                }
+            },
+            {
+                "name": "reload",
+                "description": "Reload the firearm currently in the player's hand by pressing R. Reports the ammo before the reload (ammo_before: in_magazine, magazine_capacity, in_pocket, ammo_type, infinite_ammo). If the magazine is full it returns ok:true, reloaded:false, reason:'magazine_full'. If there is no firearm in hand it returns error:'no_firearm_in_hand' (equip one with equip_item or call shoot, which auto-draws); if there is no reserve ammo it returns error:'no_reserve_ammo'. The reload animation takes a moment - wait ~2-3 seconds and call get_player_inventory / get_situation to confirm ammo.in_magazine increased. Requires HITMAN in the foreground. shoot also reloads automatically when it runs empty and has reserve ammo.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": false
+                }
             },
             {
                 "name": "get_player_inventory",
-                "description": "Get the local player's outfit/disguise (id, common name, title, kit id, charset, variation), health, and the item currently in hand: held_item {id, title, item_id, item_type, illegal, holdable, firearm} or null, plus holding_illegal_item, holding_firearm and auto_holster_illegal. 'illegal' is the game's red Illegal Item HUD flag (e.g. ICA Remote Explosive, Flash Grenade, pistols): holding such an item visibly can get you spotted/trespassed, so holster it with holster_item (or H) when not needed. World items/actions are available through list_items and list_actions.",
+                "description": "Get the local player's outfit/disguise (id, common name, title, kit id, charset, variation), health, and the item currently in hand: held_item {id, title, item_id, item_type, illegal, holdable, firearm, ammo?} or null, plus holding_illegal_item, holding_firearm, top-level ammo (null unless a firearm is held: in_magazine, magazine_capacity, in_pocket, ammo_type, ammo_type_name, infinite_ammo) and auto_holster_illegal. 'illegal' is the game's red Illegal Item HUD flag (e.g. ICA Remote Explosive, Flash Grenade, pistols): holding such an item visibly can get you spotted/trespassed, so holster it with holster_item (or H) when not needed. World items/actions are available through list_items and list_actions.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {},
@@ -1643,5 +2246,10 @@ namespace GameplayTools {
                 }
             }
         ])JSON");
+
+        for (const auto& s_Tool : s_MoreTools) {
+            s_Tools.push_back(s_Tool);
+        }
+        return s_Tools;
     }
 }

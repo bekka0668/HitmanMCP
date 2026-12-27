@@ -19,4 +19,27 @@ namespace GameplayTools {
     // shooting). IsHoldingFirearm() is true while a ZHM5ItemWeapon/IFirearm is in hand.
     bool IsHoldingFirearm();
     bool HasItemInHand();
+
+    // Detailed read-only snapshots for the automation module (shoot/equip_item) and docs.
+    struct HeldItemInfo {
+        bool m_HasItem = false;
+        bool m_IsFirearm = false;
+        bool m_Illegal = false;
+        std::string m_Title;
+        std::string m_ItemId;
+    };
+
+    struct HeldFirearmInfo {
+        bool m_Valid = false;
+        int m_BulletsInMagazine = 0;
+        int m_MagazineCapacity = 0;
+        int m_AmmoInPocket = 0;
+        int m_AmmoType = -1;
+        bool m_InfiniteAmmo = false;
+    };
+
+    HeldItemInfo GetHeldItemInfo();
+    HeldFirearmInfo GetHeldFirearmInfo();
+    nlohmann::json GetHeldItemJson();
+    nlohmann::json GetHeldFirearmAmmoJson();
 }

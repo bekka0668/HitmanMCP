@@ -2,7 +2,7 @@
 
 An in-game **MCP (Model Context Protocol) server** for [HITMAN 3](https://store.steampowered.com/app/1659040/) (World of Assassination, game build 3.300.1.0), built as a plugin for [ZHMModSDK](https://github.com/OrfeasZ/ZHMModSDK) 4.2.1.
 
-It lets an AI agent observe and play the local single-player game: input injection, screenshots, pathfinding walking, aiming/shooting, disguises, subduing NPCs, mission intel and more (54 tools) — plus built-in agent rules/playbook so it doesn't do dumb stuff.
+It lets an AI agent observe and play the local single-player game: input injection, screenshots, pathfinding walking, aiming/shooting, ammo/reload, item equipping, disguises, subduing NPCs, live alerts/objectives, mission intel and more (57 tools) - plus built-in agent rules/playbook so it doesn't do dumb stuff.
 
 > **Offline / single-player only.** The server binds to `127.0.0.1`. Do not use it to cheat on official online servers.
 
@@ -66,7 +66,7 @@ node Tools/mcp_client.mjs list
 node Tools/mcp_client.mjs call get_state
 ```
 
-Health check: `GET http://127.0.0.1:8765/health` → `{"status":"ok","version":"0.7.1",...}`
+Health check: `GET http://127.0.0.1:8765/health` → `{"status":"ok","version":"0.8.0",...}`
 
 ---
 
@@ -189,26 +189,26 @@ The server ships rules so an AI agent plays sensibly instead of brute-forcing:
 - Full playbook: tool **`get_agent_guide`** (movement, stuck recovery, doors/popups, trespassing/outfits, witness checks, Silent Assassin do's and don'ts, focus safety).
 - Agent Skill: copy [Skills/hitman/SKILL.md](Skills/hitman/SKILL.md) into your agent's skills folder (e.g. `.claude/skills/hitman/` or `~/.config/opencode/skills/hitman/`), or simply ask: "fetch the hitman skill from the HitmanMCP repo and use it".
 
-## What the AI can do (54 tools)
+## What the AI can do (57 tools)
 
 | Group | Tools |
 | --- | --- |
 | Core | `get_state`, `get_player`, `teleport_player`, `get_camera`, `get_actors`, `get_actor`, `teleport_actor`, `get_time_scale`, `set_time_scale`, `set_paused`, `set_player_invincible`, `world_to_screen`, `screen_to_world`, `get_agent_guide` |
 | Input & screen | `press_key`, `key_down`, `key_up`, `move_mouse`, `mouse_button`, `mouse_wheel`, `type_text`, `release_input`, `focus_game`, `get_input_state`, `screenshot` |
-| Automation | `walk_to_xyz` (pathfinding, no teleport), `plan_path`, `nav_grid_info`, `walk_to`, `walk_path`, `aim_at`, `shoot`, `run_sequence`, `get_action_status`, `cancel_action` |
+| Automation | `walk_to_xyz` (pathfinding, no teleport), `plan_path`, `nav_grid_info`, `walk_to`, `walk_path`, `aim_at`, `shoot`, `equip_item`, `run_sequence`, `get_action_status`, `cancel_action` |
 | Reflection | `list_entities`, `get_entity`, `set_entity_property`, `signal_entity_pin`, `list_types` |
-| Gameplay | `list_outfits`, `set_disguise`, `find_subdue_targets`, `get_area_intel`, `kill_actor`, `subdue_actor`, `revive_actor`, `list_items`, `list_actions`, `get_player_inventory` (incl. held item + illegal flag), `holster_item` |
+| Gameplay | `get_situation`, `list_outfits`, `set_disguise`, `find_subdue_targets`, `get_area_intel`, `kill_actor`, `subdue_actor`, `revive_actor`, `list_items`, `list_actions`, `get_player_inventory` (held item, illegal flag, ammo), `reload`, `holster_item` |
 | Mission | `get_contract_info`, `list_entrances`, `list_stashpoints` |
 
 Quick tips for the agent:
 
 - Call `get_agent_guide` at the start of a session.
-- Call `get_state` first; `get_player` / `get_camera` / `get_actors` / `screenshot` to see the situation.
+- Call `get_state` first; once in a mission, `get_situation` gives one compact snapshot of scene/player, held item + ammo, live **alerts** (clear/trespassing/suspicious/compromised/searching/hunted), live **objectives** (in_progress/completed/failed), nearby actors/items and hints. Use `screenshot` / `get_camera` / `get_actors` when you need the scene itself.
 - Prefer `walk_to_xyz` over teleporting; it plans over the game's nav grid and works across floors/stairs. Targets that are not on the walkable floor (items on counters/tables/planks) snap to the nearest reachable nav node on your side (`snapped_to_node: true`, then press F to pick up); stuck walks back up + sidestep and re-plan automatically.
-- Automation tools start a job and return immediately — poll `get_action_status` until `done` or `failed`.
-- Before sneaking/subduing, check `get_area_intel` (trespassing/outfits) and `find_subdue_targets` / `subdue_actor` with `dry_run: true` (witnesses).
-- `get_player_inventory` shows the item in hand and whether it is an **illegal item** (red HUD badge) or a **firearm**. Items are never holstered automatically by default (`auto_holster_illegal = false`); use `holster_item` (H) at any time to put one away, or opt in with `auto_holster_illegal = true`.
-- `shoot` gets the gun out automatically when it is holstered (opens the inventory and equips/cycles to a firearm), aims and fires — right-click alone only zooms while holstered. The agent is told it may do this on its own judgment, e.g. when caught/compromised or when shooting is faster than subduing someone or killing the target.
+- Automation tools start a job and return immediately - poll `get_action_status` until `done` or `failed`. `equip_item` (equip an inventory item by name, or `firearm: true` for any gun) is also async.
+- Before sneaking/subduing, check `get_area_intel` (outfits) and `find_subdue_targets` / `subdue_actor` with `dry_run: true` (witnesses).
+- `get_player_inventory` / `get_situation` show the item in hand, whether it is an **illegal item** (red HUD badge) or a **firearm**, and live gun ammo (`in_magazine`, `magazine_capacity`, `in_pocket`). Items are never holstered automatically by default (`auto_holster_illegal = false`); use `holster_item` (H) at any time to put one away, or opt in with `auto_holster_illegal = true`.
+- `shoot` gets the gun out automatically when it is holstered, aims and fires, and auto-reloads when the magazine runs empty if reserve ammo exists; if the gun is completely empty it fails before firing or stops early with `ammo_empty: true`. `reload` presses R manually. Right-click alone only zooms while holstered. The agent is told it may draw and shoot on its own judgment, e.g. when caught/compromised or when shooting is faster than subduing someone or killing the target.
 
 Full tool docs are built into the MCP `tools/list` descriptions and available in the [release notes](https://github.com/bekka0668/HitmanMCP/releases).
 
