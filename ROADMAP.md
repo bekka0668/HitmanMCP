@@ -59,6 +59,29 @@ Shipped in 0.11.0 (62 tools):
 - **Richer `get_area_intel`** - `trespass_risk` (live `trespassing_now`, exact/learned source + node counts, status, `hud_status`), `witnesses` (`witness_radius`, nearest living actors, `you_are_in_vision_cone`, `in_guard_cone`, `in_enforcer_cone`, `top_observer`, `exposure_risk`) and `suspicion` (live flags: `hitman_in_vision`, `npc_question`, `npc_exclamation`, `disguise_suspicious`, `disguise_compromised`; per-actor suspicion is not exposed by the SDK, so "who" is approximated by the witness/enforcer list + exposure).
 - **Not done** - the optional **agent journal** (MCP resource) and the real game-side rating / SA violation readout (still heuristic).
 
+## Known bugs (fix first)
+
+### BUG-1 (v0.11.0 regression, high) - subduing an NPC is reported as a kill -> false `silent_assassin_lost`
+
+Reported live on Freeform Training after subduing + hiding Ewan Roberts (non-lethal knockout, no neck snap):
+`get_mission_status` returned `rating: "silent_assassin_lost"`, `violations: ["non_target_killed"]`, `non_target_kills: 1` (Ewan Roberts), `non_target_knockouts: 0`.
+Evidence it is a false positive:
+- Ewan's actor record after the subdue: `alive: false, dead: true, pacified: true, hp: 100`.
+- The HUD still offered `Q SNAP NECK` (that prompt only appears on an **unconscious** NPC; a corpse only offers Drag) and no neck snap was triggered.
+
+Root cause (`Src/GameplayTools.cpp`, `ObserveMissionRun` mission ledger):
+```cpp
+const int s_Status = !s_A.m_Alive ? 2 : (s_A.m_Actor->IsPacified() ? 1 : 0); // pacified actors also have IsAlive() == false!
+```
+For a subdued/unconscious actor `ZActor::IsAlive()` returns **false** too (and `IsDead()` is true while `IsPacified()` is true), so the ledger records `alive -> dead` instead of `alive -> pacified` and counts a `non_target_killed` violation.
+Same misclassification in `ToolGetMissionStatus` target status: `s_DeadNow = !s_A.m_Alive; s_PacifiedNow = s_A.m_Alive && IsPacified();` -> an unconscious target is reported as `status: "dead"`.
+
+Fix:
+- Classify **pacified first**: `IsPacified() -> 1 (unconscious/knockout)`, else `!m_Alive -> 2 (dead)`, else `0 (alive)`.
+- Apply in `ObserveMissionRun` (actor loop) and in the `ToolGetMissionStatus` targets loop (active actors + ledger fallback); audit any other `!m_Alive => dead` assumption (e.g. target status strings).
+- Expected after fix: subdue -> `non_target_knockouts: 1`, `non_target_kills: 0`, no `non_target_killed` violation; hiding the body afterwards (no body found) keeps the rating clean; `kill_actor` still counts as a kill.
+- Regression test to add: `subdue_actor` a non-target, call `get_mission_status` -> `non_target_kills: 0`, `non_target_knockouts: 1`, `violations: []`; then `kill_actor` another non-target -> `non_target_kills: 1`, `violations: ["non_target_killed"]`.
+
 ## Next up (v0.12 candidates)
 
 - **Real rating / SA violation RE** - locate the game's rating / violation tracking in memory so `get_mission_status.rating` is exact instead of heuristic.
