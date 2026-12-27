@@ -1,6 +1,6 @@
 # HitmanMCP Roadmap
 
-Working notes for what to add or improve next. Current release: **v0.10.0** (61 tools) - ships the v0.8 + v0.9 + v0.10 scope below.
+Working notes for what to add or improve next. Current release: **v0.10.1** (61 tools) - finishes the v0.8 + v0.9 + v0.10 scope below.
 
 Focus for the next versions is **reliability and awareness**, not adding more raw tools.
 
@@ -42,10 +42,13 @@ Shipped in 0.10.0 (finishes the v0.9 interaction scope; 61 tools):
 - **Run / crouch** - `walk_to_xyz` accepts `crouch=true` (toggles `C`, result `crouched`) and `run=true` (Shift); never runs while dragging a body.
 - **Line-of-sight raycasts** - `ZCollisionManager::RayCastClosestHit` from each observer's eye to the nav node occludes vision cones with static geometry (`line_of_sight=true` default, `stealth.los_raycasts` / `los_blocked`).
 
-Still open (not shipped):
-- **Exact `ZTrespassingRuleEntity` zone evaluation** - the trespass map is still learned empirically from the live flag.
-- **Body-drag edge cases** - sprinting through a door while dragging can leave the body behind; the dump step reports it with a hint instead of auto-recovering.
-- **HUD-exact prompt / alert text** - the prompt reader is a heuristic (action manager + items + actors), not the exact on-screen focus; VAULT/CLIMB-like movement prompts are not in the list.
+## v0.10.1 - "Stable ground" (shipped in 0.10.1)
+
+Finishes the remaining v0.9 / v0.10 items (61 tools, same tool list):
+- **Exact `ZTrespassingRuleEntity` zone evaluation** - nav nodes are labelled for the current outfit by the game's own disguise-zone rule query (the same `ZTrespassingRuleEntity` evaluation the HUD trespass warning uses). `get_situation.trespass_memory` reports `source: "exact_zones"`, `exact_legal_nodes` / `exact_restricted_nodes`, `exact_available` / `exact_used`; `plan_path` / `walk_to_xyz` report `stealth.trespass_source` / `trespass_exact`. The map is rebuilt when the outfit changes (verified on Freeform Training: Training Suit 266 legal / 953 restricted, Yacht Crew 1190 / 29, Yacht Security 1219 / 0). Learned nodes from the live flag stay as fallback when the native query is unavailable.
+- **Body-drag auto-recovery** - `hide_body` watches the dragged body while walking to the dump container; if the drag is lost (door, bump, stray `B`), it notices within ~0.5 s, increments `drag_recoveries` and splices walk-back-to-body + `drag_body` (+ walk-to-container at the dump step) in front of the current step, up to 3 recoveries, then finishes the dump. Dump verification reports `verified: dump_animation_seen` (the game's being-dumped flag was observed) / `m_bBodyHidden` / `drag_ended_after_dump_hold` (on 3.300.1.0 `m_bBodyHidden` is not raised after a closet dump).
+- **Exact HUD alert/status text** - `get_situation.alerts.hud_status` reads the game's live HUD status-line state (`ZAIStateToHUDMessageConverter`, background scan, state int 1-22 -> `EGAME_TEXT_SL_*` key + text: Clear, Spotted, Searching, Hunting, Hostile Area, Body Found, ...). Hints use it for HUNTED/SEARCHING/COMPROMISED/HOSTILE AREA wording. Caveat: the TRESPASSING banner is a separate HUD element; the status line can read `Clear` while `alerts.trespassing` is true, so trespassing still comes from the live flag / exact zones.
+- **HUD-exact prompt focus** - still a heuristic: the prompt reader (action manager + items + actors) is not the exact on-screen focus; the HUD prompt display controller's arrays are not the live source (data is pushed straight to Scaleform), and VAULT/CLIMB-like movement prompts are not in the list. Confirm with a screenshot when a key does nothing.
 
 ## v0.11 - "Mission-aware stealth"
 
@@ -71,6 +74,6 @@ Still open (not shipped):
 
 ## Recommended order
 
-1. ~~v0.8~~ (shipped), ~~v0.9 stealth~~ (shipped), ~~v0.10 interaction layer~~ (shipped).
+1. ~~v0.8~~ (shipped), ~~v0.9 stealth~~ (shipped), ~~v0.10 interaction layer~~ (shipped), ~~v0.10.1 stable ground~~ (shipped).
 2. Next: quality work that is cheap and visible - in-repo test scenarios, online guard, diagnostics.
-3. Then **v0.11** mission-aware stealth (needs the HUD-state / rating RE).
+3. Then **v0.11** mission-aware stealth (needs the mission rating / SA violation RE).

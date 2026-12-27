@@ -238,6 +238,7 @@ namespace {
         int m_InteractPhase = 0;
         int m_InteractTries = 0;
         uint64_t m_InteractAt = 0;
+        bool m_DumpSeen = false; // m_bIsBeingDumped was observed during the G hold (dump animation started)
         uint64_t m_TargetEntity = 0;
         std::string m_OutfitBefore;
         SVector3 m_TargetPoint{};
@@ -377,6 +378,14 @@ namespace {
         uint64_t m_FinishedAt = 0;
         std::vector<nlohmann::json> m_Results;
         StepState m_StateData;
+        // hide_body drag watchdog: if the body is dropped while walking to the dump,
+        // walk back to it, drag it again and continue (up to 3 recoveries).
+        bool m_DragWatch = false;
+        uint64_t m_DragActorId = 0;
+        std::string m_DragActorName;
+        int m_DragRecoveries = 0;
+        int m_DragLostStreak = 0;
+        uint64_t m_DragNextCheck = 0;
     };
 
     Job g_Job;
@@ -844,6 +853,8 @@ namespace {
             { "added_cost", s_Report.m_AddedCost },
             { "known_legal_nodes", s_Report.m_KnownLegalNodes },
             { "known_restricted_nodes", s_Report.m_KnownRestrictedNodes },
+            { "trespass_source", s_Report.m_TrespassSource },
+            { "trespass_exact", s_Report.m_TrespassExact },
             { "waited_for_clear_ms", p_State.m_TotalWaitedMs },
             { "wait_events", p_State.m_WaitEvents },
             { "replans", p_State.m_StealthReplans }
@@ -1791,7 +1802,14 @@ namespace {
             return Fail("Actor '" + ActorDisplayName(s_Actor) + "' is already hidden; there is no body to drag.");
         }
         if (s_Actor->m_bIsBeingDragged) {
-            return Done({ { "dragging", true }, { "already_dragging", true }, { "actor_name", ActorDisplayName(s_Actor) } });
+            nlohmann::json s_Done = { { "dragging", true }, { "actor_name", ActorDisplayName(s_Actor) } };
+            if (p_State.m_InteractPhase == 0) {
+                s_Done["already_dragging"] = true;
+            }
+            else {
+                s_Done["tries"] = p_State.m_InteractTries + 1;
+            }
+            return Done(s_Done);
         }
         if (s_Actor->IsAlive() && !s_Actor->IsPacified()) {
             return Fail("Actor '" + ActorDisplayName(s_Actor) + "' is still conscious; subdue or eliminate them first.");
@@ -1863,6 +1881,7 @@ namespace {
             p_State.m_DeadlineAt = p_Now + static_cast<uint64_t>(p_Step.m_TimeoutMs);
             p_State.m_InteractPhase = 0;
             p_State.m_InteractTries = 0;
+            p_State.m_DumpSeen = false;
         }
         if (IsPaused()) {
             return Fail("The game is paused; unpause it with set_paused(false) before dumping a body.");
@@ -1924,6 +1943,9 @@ namespace {
         }
         // The dump animation (pick the body up, put it into the container) plays for several
         // seconds after G is released. Poll m_bBodyHidden up to 5 s first.
+        if (s_Actor->m_bIsBeingDumped) {
+            p_State.m_DumpSeen = true; // the game's dump animation / being-dumped state was observed
+        }
         if (p_Now - p_State.m_InteractAt < 5000) {
             if (s_Actor->m_bBodyHidden) {
                 return Done({ { "hidden", true }, { "verified", "m_bBodyHidden" }, { "actor_name", ActorDisplayName(s_Actor) }, { "tries", p_State.m_InteractTries + 1 } });
@@ -1935,11 +1957,13 @@ namespace {
         }
         // Observed on 3.300.1.0: after a closet dump the body is gone from the world, but the
         // actor's m_bBodyHidden flag is not raised. If the drag ended while/after we held G,
-        // the dump consumed the body -> treat it as hidden.
+        // the dump consumed the body -> treat it as hidden. Prefer the stronger evidence: the
+        // game's own m_bIsBeingDumped flag was seen toggling during the hold.
         if (!s_Actor->m_bIsBeingDragged && !s_Actor->m_bIsBeingDumped) {
             return Done({
                 { "hidden", true },
-                { "verified", "drag_ended_after_dump_hold" },
+                { "verified", p_State.m_DumpSeen ? "dump_animation_seen" : "drag_ended_after_dump_hold" },
+                { "dump_animation_seen", p_State.m_DumpSeen },
                 { "m_bBodyHidden", false },
                 { "actor_name", ActorDisplayName(s_Actor) },
                 { "tries", p_State.m_InteractTries + 1 }
@@ -2514,6 +2538,15 @@ namespace {
             s_Result["step_index"] = p_Job.m_Index + 1;
             s_Result["step_type"] = StepTypeName(p_Job.m_Steps[p_Job.m_Index].m_Type);
         }
+        if (p_Job.m_Index < p_Job.m_Steps.size() && p_Job.m_Name == "hide_body" &&
+            p_Job.m_Steps[p_Job.m_Index].m_Type == StepType::DragBody &&
+            s_Result.value("dragging", false)) {
+            // Only start watching for a lost drag once the body is actually being dragged
+            // (never during the initial walk to the body).
+            p_Job.m_DragWatch = true;
+            p_Job.m_DragLostStreak = 0;
+            p_Job.m_DragNextCheck = p_Now + 350;
+        }
         p_Job.m_Results.push_back(s_Result);
         ++p_Job.m_Index;
         if (p_Job.m_Index >= p_Job.m_Steps.size()) {
@@ -2571,13 +2604,137 @@ namespace {
         if (!g_Job.m_Results.empty()) {
             s_Status["result"] = g_Job.m_Results.back();
         }
+        if (g_Job.m_Name == "hide_body") {
+            s_Status["drag_recoveries"] = g_Job.m_DragRecoveries;
+        }
         return s_Status;
+    }
+
+    // hide_body: while walking to the dump container (or while aiming at it), the body
+    // can be dropped (a door swinging back, bumping into something, pressing B again).
+    // When that happens, splice recovery steps in front of the current step: walk back
+    // to the body (stealth pathfinding, doors opened), drag it again, and if we were
+    // already at the dump step, walk back to the dump container too. Up to 3 recoveries.
+    bool TryRecoverLostDrag(const uint64_t p_Now) {
+        if (!g_Job.m_DragWatch || g_Job.m_State != "running" || p_Now < g_Job.m_DragNextCheck) {
+            return false;
+        }
+        g_Job.m_DragNextCheck = p_Now + 220;
+        if (g_Job.m_Index >= g_Job.m_Steps.size()) {
+            return false;
+        }
+        ZActor* s_Actor = g_Job.m_DragActorId != 0
+            ? FindActorById(g_Job.m_DragActorId)
+            : FindActorByName(g_Job.m_DragActorName);
+        if (!s_Actor) {
+            return false; // actor removed/despawned: the dump step handles it
+        }
+        if (s_Actor->m_bIsBeingDragged || s_Actor->m_bIsBeingDumped) {
+            g_Job.m_DragLostStreak = 0;
+            return false;
+        }
+        if (s_Actor->m_bBodyHidden) {
+            return false;
+        }
+        const Step& s_Current = g_Job.m_Steps[g_Job.m_Index];
+        if (s_Current.m_Type != StepType::WalkXyz && s_Current.m_Type != StepType::DumpBody) {
+            g_Job.m_DragLostStreak = 0;
+            return false;
+        }
+        // While the dump step is holding G / playing the dump animation the drag flag
+        // naturally turns false (the body is being consumed by the container) - that is
+        // success, not a lost drag. Only recover during the pre-dump (aiming) phase.
+        if (s_Current.m_Type == StepType::DumpBody && g_Job.m_StateData.m_InteractPhase != 0) {
+            g_Job.m_DragLostStreak = 0;
+            return false;
+        }
+        if (++g_Job.m_DragLostStreak < 2) {
+            return false;
+        }
+        if (g_Job.m_DragRecoveries >= 3) {
+            FailJob(
+                g_Job, p_Now,
+                "Lost the drag on '" + ActorDisplayName(s_Actor) + "' again and could not keep hold of the body after " +
+                std::to_string(g_Job.m_DragRecoveries) + " recovery attempt(s). The body may be stuck behind a door or on another floor. "
+                "Check get_interaction_prompt / screenshot, drag it manually (press B near the body), or use dump_body near the container."
+            );
+            return true;
+        }
+        SVector3 s_ActorPos{};
+        SVector3 s_PlayerPos{};
+        ZSpatialEntity* s_PlayerSpatial = nullptr;
+        if (!GetActorWorldPoint(s_Actor, s_ActorPos) || !GetPlayerSpatial(s_PlayerSpatial, s_PlayerPos)) {
+            return false;
+        }
+        SVector3 s_StandPos = s_ActorPos;
+        {
+            float s_Dx = s_PlayerPos.x - s_ActorPos.x;
+            float s_Dy = s_PlayerPos.y - s_ActorPos.y;
+            const float s_Len = std::hypot(s_Dx, s_Dy);
+            if (s_Len > 0.25f) {
+                s_Dx /= s_Len;
+                s_Dy /= s_Len;
+            }
+            else {
+                s_Dx = 1.0f;
+                s_Dy = 0.0f;
+            }
+            s_StandPos = SVector3(s_ActorPos.x + s_Dx * 0.85f, s_ActorPos.y + s_Dy * 0.85f, s_ActorPos.z);
+        }
+        nlohmann::json s_ActorBase = g_Job.m_DragActorId != 0
+            ? nlohmann::json{ { "actor_id", std::to_string(g_Job.m_DragActorId) } }
+            : nlohmann::json{ { "actor_name", g_Job.m_DragActorName } };
+        std::vector<Step> s_Injected;
+        {
+            nlohmann::json s_W = s_ActorBase;
+            s_W["type"] = "walk_xyz";
+            s_W["x"] = s_StandPos.x;
+            s_W["y"] = s_StandPos.y;
+            s_W["z"] = s_StandPos.z;
+            s_W["tolerance"] = 0.2;
+            s_W["run"] = false;
+            s_W["open_doors"] = true;
+            s_W["avoid_trespass"] = false; // we are already standing where the body was dropped; never block going back
+            s_W["stealth"] = false;
+            s_W["timeout_ms"] = 60000;
+            s_Injected.push_back(ParseStep(s_W, "walk_xyz"));
+        }
+        {
+            nlohmann::json s_D = s_ActorBase;
+            s_Injected.push_back(ParseStep(s_D, "drag_body"));
+        }
+        if (s_Current.m_Type == StepType::DumpBody) {
+            nlohmann::json s_W = s_ActorBase;
+            s_W["type"] = "walk_xyz";
+            s_W["x"] = s_Current.m_Tx;
+            s_W["y"] = s_Current.m_Ty;
+            s_W["z"] = s_Current.m_Tz;
+            s_W["tolerance"] = 1.2;
+            s_W["run"] = false;
+            s_W["open_doors"] = true;
+            s_W["avoid_trespass"] = false;
+            s_W["stealth"] = false;
+            s_W["timeout_ms"] = 90000;
+            s_Injected.push_back(ParseStep(s_W, "walk_xyz"));
+        }
+        InputTools::ReleaseAll();
+        g_Job.m_Steps.insert(g_Job.m_Steps.begin() + static_cast<std::ptrdiff_t>(g_Job.m_Index), s_Injected.begin(), s_Injected.end());
+        ++g_Job.m_DragRecoveries;
+        g_Job.m_DragLostStreak = 0;
+        g_Job.m_DragNextCheck = p_Now + 800;
+        BeginStep(g_Job, p_Now);
+        g_Job.m_Message = "Lost the drag on '" + ActorDisplayName(s_Actor) + "' - recovering (attempt " +
+            std::to_string(g_Job.m_DragRecoveries) + "/3): walking back to the body";
+        return true;
     }
 }
 
 namespace Automation {
     void Tick(const uint64_t p_NowMs) {
         if (g_Job.m_State != "running" || g_Job.m_Index >= g_Job.m_Steps.size()) {
+            return;
+        }
+        if (TryRecoverLostDrag(p_NowMs)) {
             return;
         }
         Step& s_Step = g_Job.m_Steps[g_Job.m_Index];
@@ -2689,6 +2846,8 @@ namespace Automation {
                 { "added_cost", s_Report.m_AddedCost },
                 { "known_legal_nodes", s_Report.m_KnownLegalNodes },
                 { "known_restricted_nodes", s_Report.m_KnownRestrictedNodes },
+                { "trespass_source", s_Report.m_TrespassSource },
+                { "trespass_exact", s_Report.m_TrespassExact },
                 { "blocked_by_trespass", s_Report.m_BlockedByTrespass }
             };
             if (!s_Report.m_TopObserver.empty()) {
@@ -2969,6 +3128,9 @@ namespace Automation {
                 s_Steps.push_back(ParseStep(s_D, "dump_body"));
             }
             StartJob("hide_body", std::move(s_Steps), s_Now);
+            g_Job.m_DragWatch = false; // enabled by FinishStep once the first drag_body succeeds
+            g_Job.m_DragActorId = s_ActorEntityId;
+            g_Job.m_DragActorName = s_ActorName;
             p_Result = McpToolResult{ false, JobStatusJson() };
             return true;
         }
@@ -3083,7 +3245,7 @@ namespace Automation {
             },
             {
                 "name": "walk_to_xyz",
-                "description": "PREFERRED walking tool. Starts an asynchronous pathfinding walk to a 3D coordinate (x, y, z) WITHOUT teleporting: A* over the game's reasoning-grid waypoint graph (z selects the floor), routing around walls/cars/barriers and across stairs/floors. STEALTH-AWARE BY DEFAULT (stealth=true): risk-weighted A* prefers routes outside nearby living actors' vision cones (active enforcers who see through your disguise weighted 12, guards 6, civilians 2.5; seen range 18/16/9 m), refuses to enter nav nodes learned as restricted for your current outfit (avoid_trespass=true; areas are learned from the live trespassing flag in get_situation and while walking), replans every ~0.8 s as actors move, and pauses up to 5 s when the next stretch is watched while your current spot is safe (wait_if_exposed=true). If it crosses into a restricted area it stops with a trespassing error and marks the nearby nav nodes as restricted for that outfit. Set stealth=false for plain shortest-distance routing, avoid_trespass=false (or allow_trespass=true) to allow restricted areas, wait_if_exposed=false to never pause. Targets that are NOT on the walkable floor (items on counters/tables/planks) snap to the nearest reachable grid node (snapped_to_node:true, snap_reason, hint). Stuck detection: no movement / no progress for a few seconds -> backs up + sidesteps, re-plans, up to 4 retries. Result includes a 'stealth' report (risk_level, exposed_waypoints, exposure_score, known_legal_nodes, known_restricted_nodes, waited_for_clear_ms, replans, top_observer, warnings). Returns a task status immediately; poll get_action_status until done/failed. Use plan_path to preview the route and its stealth report.",
+                "description": "PREFERRED walking tool. Starts an asynchronous pathfinding walk to a 3D coordinate (x, y, z) WITHOUT teleporting: A* over the game's reasoning-grid waypoint graph (z selects the floor), routing around walls/cars/barriers and across stairs/floors. STEALTH-AWARE BY DEFAULT (stealth=true): risk-weighted A* prefers routes outside nearby living actors' vision cones (active enforcers who see through your disguise weighted 12, guards 6, civilians 2.5; seen range 18/16/9 m), refuses to enter nav nodes restricted for your current outfit (avoid_trespass=true; nodes are labelled with the game's own ZTrespassingRuleEntity/disguise-zone evaluation when available - trespass_source:'exact_zones' - with learned nodes from the live trespassing flag as fallback), replans every ~0.8 s as actors move, and pauses up to 5 s when the next stretch is watched while your current spot is safe (wait_if_exposed=true). If it crosses into a restricted area it stops with a trespassing error and remembers the nearby nav nodes for that outfit. Set stealth=false for plain shortest-distance routing, avoid_trespass=false (or allow_trespass=true) to allow restricted areas, wait_if_exposed=false to never pause. Targets that are NOT on the walkable floor (items on counters/tables/planks) snap to the nearest reachable grid node (snapped_to_node:true, snap_reason, hint). Stuck detection: no movement / no progress for a few seconds -> backs up + sidesteps, re-plans, up to 4 retries. Result includes a 'stealth' report (risk_level, exposed_waypoints, exposure_score, known_legal_nodes, known_restricted_nodes, trespass_source, trespass_exact, waited_for_clear_ms, replans, top_observer, warnings). Returns a task status immediately; poll get_action_status until done/failed. Use plan_path to preview the route and its stealth report.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -3094,7 +3256,7 @@ namespace Automation {
                         "run": { "type": "boolean", "description": "Hold Shift to run along the path. Default false." },
                         "timeout_ms": { "type": "integer", "minimum": 100, "maximum": 600000, "description": "Maximum real time for the whole walk. Default 60000." },
                         "stealth": { "type": "boolean", "description": "Risk-weighted A* around actor vision cones + dynamic replanning + waiting. Default true." },
-                        "avoid_trespass": { "type": "boolean", "description": "Refuse to enter nav nodes learned as restricted for your current outfit. Default true." },
+                        "avoid_trespass": { "type": "boolean", "description": "Refuse to enter nav nodes restricted for your current outfit (exact disguise-zone rule evaluation when available, else learned nodes). Default true." },
                         "allow_trespass": { "type": "boolean", "description": "When true, overrides avoid_trespass to false (go through restricted areas). Default false." },
                         "wait_if_exposed": { "type": "boolean", "description": "Pause up to 5 s when the next stretch is watched while your current spot is safe. Default true." },
                         "crouch": { "type": "boolean", "description": "Toggle crouch (C) at the start of the walk if standing (quieter/smaller profile). Stays crouched after the walk. Default false." },
@@ -3107,7 +3269,7 @@ namespace Automation {
             },
             {
                 "name": "plan_path",
-                "description": "Synchronously compute (but do not walk) a STEALTH-AWARE reasoning-grid route from the player's current position to (x, y, z). Returns waypoint_count, path_length_m, plan time, waypoints, and a 'stealth' report: risk_level (none/low/medium/high), exposed_waypoints, exposure_score, max_node_risk, top_observer, known_legal_nodes/known_restricted_nodes, blocked_by_trespass and warnings. By default stealth=true (risk-weighted A* around actor vision cones; enforcers see through your disguise, guards are high risk, civilians minor) and avoid_trespass=true (refuses to enter nav nodes learned as restricted for your current outfit; if no legal route exists it fails with blocked_by_trespass=true and explains why). Use it before walking to check whether a route crosses an enforcer/guard cone or a restricted area; then call walk_to_xyz with the same flags.",
+                "description": "Synchronously compute (but do not walk) a STEALTH-AWARE reasoning-grid route from the player's current position to (x, y, z). Returns waypoint_count, path_length_m, plan time, waypoints, and a 'stealth' report: risk_level (none/low/medium/high), exposed_waypoints, exposure_score, max_node_risk, top_observer, known_legal_nodes/known_restricted_nodes, trespass_source ('exact_zones' = the game's own ZTrespassingRuleEntity/disguise-zone rule evaluation for your current outfit, 'learned' = empirical fallback), trespass_exact, blocked_by_trespass and warnings. By default stealth=true (risk-weighted A* around actor vision cones; enforcers see through your disguise, guards are high risk, civilians minor) and avoid_trespass=true (refuses to enter nav nodes restricted for your current outfit; if no legal route exists it fails with blocked_by_trespass=true and explains why). The exact zone map is rebuilt automatically when your outfit changes. Use it before walking to check whether a route crosses an enforcer/guard cone or a restricted area; then call walk_to_xyz with the same flags.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -3115,7 +3277,7 @@ namespace Automation {
                         "y": { "type": "number" },
                         "z": { "type": "number", "description": "Z selects the destination floor." },
                         "stealth": { "type": "boolean", "description": "Risk-weighted routing around actor vision cones. Default true." },
-                        "avoid_trespass": { "type": "boolean", "description": "Block nav nodes learned as restricted for your current outfit. Default true." },
+                        "avoid_trespass": { "type": "boolean", "description": "Block nav nodes restricted for your current outfit (exact zone rule evaluation when available, else learned nodes). Default true." },
                         "allow_trespass": { "type": "boolean", "description": "When true, overrides avoid_trespass to false. Default false." },
                         "line_of_sight": { "type": "boolean", "description": "Occlusion raycasts: walls/cover block actor vision cones. Default true." }
                     },
@@ -3229,7 +3391,7 @@ namespace Automation {
             },
             {
                 "name": "get_action_status",
-                "description": "Get the status of the current/last automated action: id, state (idle, running, done, failed, cancelled), current step, message, elapsed time, per-step results and error if failed. Poll this after walk_to/walk_path/aim_at/shoot/run_sequence.",
+                "description": "Get the status of the current/last automated action: id, name, state (idle, running, done, failed, cancelled), current step (step_index/step_count/current_step_type), message, elapsed time, drag_recoveries (hide_body: how many times a lost body drag was auto-recovered), per-step results and error if failed. Poll this after walk_to_xyz/walk_to/walk_path/aim_at/shoot/run_sequence/equip_item/pick_up_item/take_disguise/hide_body.",
                 "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
             },
             {
@@ -3258,7 +3420,7 @@ namespace Automation {
                         "reach": { "type": "number", "description": "Max distance (m) you may be from the item to try pressing F. Default 3." },
                         "tolerance": { "type": "number", "description": "Walk arrival tolerance in metres for the walk step. Default 0.5." },
                         "stealth": { "type": "boolean", "description": "Stealth-aware walking for the walk step. Default true." },
-                        "avoid_trespass": { "type": "boolean", "description": "Avoid learned restricted nav nodes on the walk. Default true." },
+                        "avoid_trespass": { "type": "boolean", "description": "Avoid restricted nav nodes on the walk (exact zone evaluation when available). Default true." },
                         "allow_trespass": { "type": "boolean", "description": "When true, allow walking through restricted areas." },
                         "wait_if_exposed": { "type": "boolean", "description": "Pause up to 5 s if the next stretch is watched. Default true." },
                         "run": { "type": "boolean", "description": "Hold Shift while walking. Default false." },
@@ -3282,7 +3444,7 @@ namespace Automation {
                         "reach": { "type": "number", "description": "Max distance (m) to the body before giving up. Default 3." },
                         "tolerance": { "type": "number", "description": "Walk arrival tolerance in metres. Default 0.7." },
                         "stealth": { "type": "boolean", "description": "Stealth-aware walking. Default true." },
-                        "avoid_trespass": { "type": "boolean", "description": "Avoid learned restricted nav nodes. Default true." },
+                        "avoid_trespass": { "type": "boolean", "description": "Avoid restricted nav nodes (exact zone evaluation when available). Default true." },
                         "allow_trespass": { "type": "boolean", "description": "When true, allow walking through restricted areas." },
                         "wait_if_exposed": { "type": "boolean", "description": "Pause up to 5 s if the next stretch is watched. Default true." },
                         "run": { "type": "boolean", "description": "Hold Shift while walking. Default false." },
@@ -3294,7 +3456,7 @@ namespace Automation {
             },
             {
                 "name": "hide_body",
-                "description": "Drag a subdued/dead NPC's body to the nearest registered body container (closet/dumpster) and dump it (start async job; poll get_action_status). Provide 'actor_id' or 'actor_name'. Steps: walk to the body (walk=true, default, stealth-aware) -> aim at it and press B to drag (verified via the actor's 'being dragged' flag) -> walk to the dump spot (nearest dumpbody action to the body, or explicit dump_x/dump_y/dump_z; the dump prompt is [G] DUMP; never runs while dragging so the body is not left behind) -> aim at the container, press G to dump and VERIFY the body is hidden (result: hidden:true). Fails with a clear hint if the actor is conscious, already hidden, or the dump did not register (e.g. not dragging any more). Args also accept the walk_to_xyz options (stealth, avoid_trespass, allow_trespass, wait_if_exposed, run, crouch, timeout_ms).",
+                "description": "Drag a subdued/dead NPC's body to the nearest registered body container (closet/dumpster) and dump it (start async job; poll get_action_status). Provide 'actor_id' or 'actor_name'. Steps: walk to the body (walk=true, default, stealth-aware) -> aim at it and press B to drag (verified via the actor's 'being dragged' flag) -> walk to the dump spot (nearest dumpbody action to the body, or explicit dump_x/dump_y/dump_z; the dump prompt is [G] DUMP; never runs while dragging so the body is not left behind) -> aim at the container, HOLD G (~1.8 s) to dump and VERIFY the body is hidden (result: hidden:true, verified:'dump_animation_seen' when the game's being-dumped flag was observed, 'm_bBodyHidden', or 'drag_ended_after_dump_hold'). AUTO-RECOVERY: if the drag is lost on the way (body dropped by a door, bump or a stray B press), the job notices within ~0.5 s (get_action_status.drag_recoveries) and splices walk-back-to-body + drag_body (+ walk-to-dump when it happened at the dump step) in front of the current step, up to 3 recoveries, then carries on. Fails with a clear hint if the actor is conscious, already hidden, the recovery budget is exhausted, or the dump did not register. Args also accept the walk_to_xyz options (stealth, avoid_trespass, allow_trespass, wait_if_exposed, run, crouch, timeout_ms).",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -3307,7 +3469,7 @@ namespace Automation {
                         "dump_tolerance": { "type": "number", "description": "Arrival tolerance for the walk to the dump spot. Default 1.2." },
                         "dump_reach": { "type": "number", "description": "Max distance (m) from the dump spot to press E. Default 4.5." },
                         "stealth": { "type": "boolean", "description": "Stealth-aware walking. Default true." },
-                        "avoid_trespass": { "type": "boolean", "description": "Avoid learned restricted nav nodes. Default true." },
+                        "avoid_trespass": { "type": "boolean", "description": "Avoid restricted nav nodes (exact zone evaluation when available). Default true." },
                         "allow_trespass": { "type": "boolean", "description": "When true, allow walking through restricted areas." },
                         "wait_if_exposed": { "type": "boolean", "description": "Pause up to 5 s if the next stretch is watched. Default true." },
                         "run": { "type": "boolean", "description": "Hold Shift while walking. Default false." },

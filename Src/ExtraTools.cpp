@@ -5,6 +5,7 @@
 #include "GameplayTools.h"
 #include "InputTools.h"
 #include "MissionTools.h"
+#include "NativeState.h"
 #include "ReflectionTools.h"
 #include "ScreenTools.h"
 #include "ToolArgs.h"
@@ -78,6 +79,7 @@ namespace ExtraTools {
     }
 
     void RestoreOnUnload() {
+        NativeState::Shutdown();
         Automation::Shutdown();
         GameplayTools::Shutdown();
         InputTools::ReleaseAll();

@@ -2,6 +2,7 @@
 
 #include "Automation.h"
 #include "InputTools.h"
+#include "NativeState.h"
 #include "Pathfinding.h"
 #include "ToolArgs.h"
 
@@ -1819,6 +1820,7 @@ namespace {
         if (Globals::GameStatsManager) {
             const ZGameStatsManager* s_Stats = Globals::GameStatsManager;
             s_Result["alerts"] = AiStateJson(s_Stats->m_gameState);
+            s_Result["alerts"]["hud_status"] = NativeState::GetHudStatusJson();
             if (s_Debug) {
                 s_Result["alerts_debug"] = {
                     { "m_gameState", AiStateJson(s_Stats->m_gameState) },
@@ -2057,7 +2059,14 @@ namespace {
             { "known_legal_nodes", s_TrespassSummary.m_KnownLegalNodes },
             { "known_restricted_nodes", s_TrespassSummary.m_KnownRestrictedNodes },
             { "total_nodes", s_TrespassSummary.m_TotalNodes },
-            { "note", "Pathfinding learns which nav nodes are legal/restricted for each outfit from the live trespassing flag. plan_path/walk_to_xyz with avoid_trespass=true (default) refuse to enter nodes learned as restricted; unknown areas are still explored live." }
+            { "exact_available", s_TrespassSummary.m_ExactAvailable },
+            { "exact_used", s_TrespassSummary.m_ExactUsed },
+            { "exact_legal_nodes", s_TrespassSummary.m_ExactLegalNodes },
+            { "exact_restricted_nodes", s_TrespassSummary.m_ExactRestrictedNodes },
+            { "source", s_TrespassSummary.m_ExactUsed ? "exact_zones" : "learned" },
+            { "note", s_TrespassSummary.m_ExactUsed
+                ? "Nav nodes are labelled for the current outfit by the game's own ZTrespassingRuleEntity/disguise-zone evaluation (exact zone evaluation; same rules as the HUD trespass warning). plan_path/walk_to_xyz with avoid_trespass=true refuse to enter restricted nodes. Learned live observations are kept as fallback/diagnostics."
+                : "Pathfinding learns which nav nodes are legal/restricted for each outfit from the live trespassing flag. plan_path/walk_to_xyz with avoid_trespass=true (default) refuse to enter nodes learned as restricted; unknown areas are still explored live." }
         };
 
         nlohmann::json s_Hints = nlohmann::json::array();
@@ -2074,17 +2083,30 @@ namespace {
         }
         if (Globals::GameStatsManager) {
             const ZAIGameState& s_State = Globals::GameStatsManager->m_gameState;
-            const std::string s_Status = SituationStatus(s_State);
-            if (s_Status == "hunted") {
+            const NativeState::HudStatusInfo s_HudStatus = NativeState::GetHudStatus();
+            const std::string s_Status = std::string(SituationStatus(s_State));
+            const int s_HudState = s_HudStatus.m_Available ? s_HudStatus.m_State : -1;
+            const bool s_HudHunted = s_HudState == 8 || s_HudState == 10 || s_HudState == 11 || s_HudState == 9 || s_HudState == 1 || s_HudState == 7;
+            const bool s_HudSearching = s_HudState == 13 || s_HudState == 4 || s_HudState == 6 || s_HudState == 16 || s_HudState == 17 ||
+                s_HudState == 18 || s_HudState == 19 || s_HudState == 20 || s_HudState == 21 || s_HudState == 22;
+            const bool s_HudCompromised = s_HudState == 12 || s_HudState == 2 || s_HudState == 14 || s_HudState == 15;
+            const bool s_HudHostileArea = s_HudState == 3;
+            if (s_HudStatus.m_Available && s_HudState != 5) {
+                s_Hints.push_back("Exact HUD status line: " + s_HudStatus.m_Text + " (" + s_HudStatus.m_Key + ").");
+            }
+            if (s_HudStatus.m_Available ? s_HudHunted : s_Status == "hunted") {
                 s_Hints.push_back("HUNTED/COMBAT: guards are actively hunting or engaging you. Fight back (shoot), take cover, or break line of sight; staying in the open will get you killed.");
             }
-            else if (s_Status == "searching") {
+            else if (s_HudStatus.m_Available ? s_HudSearching : s_Status == "searching") {
                 s_Hints.push_back("Guards are alerted and searching for you. Leave the area, break line of sight, or change into a matching outfit before they confront you.");
             }
-            else if (s_Status == "compromised") {
+            else if (s_HudStatus.m_Available ? s_HudCompromised : s_Status == "compromised") {
                 s_Hints.push_back("You are being seen doing something illegal / your disguise is compromised. Break line of sight or leave quickly before guards confront you.");
             }
-            else if (s_Status == "trespassing_spotted" || s_Status == "trespassing") {
+            else if (s_HudHostileArea || s_Status == "trespassing_spotted" || s_Status == "trespassing") {
+                // The HUD status line only covers the AI/search state (e.g. "Hostile Area"); simple
+                // trespassing shows the separate TRESPASSING banner and leaves the status line at
+                // "Clear", so the live trespassing flag must always be honoured here.
                 s_Hints.push_back("TRESPASSING: your current outfit is not allowed here. Leave the restricted area or get an outfit people wear there (get_area_intel lists nearby outfits).");
             }
         }
@@ -2856,7 +2878,7 @@ namespace GameplayTools {
         const nlohmann::json s_MoreTools = nlohmann::json::parse(R"JSON([
             {
                 "name": "get_situation",
-                "description": "Compact one-call situation snapshot for decision making - prefer this over calling get_state/get_player/get_player_inventory/get_actors separately. Returns: scene (stage_name, resource, paused); player (position, hp/max_hp, outfit, held_item with ammo, holding_illegal_item, holding_firearm, auto_holster_illegal); live 'alerts' from the game's AI state (status: clear/trespassing/suspicious/searching/alerted/compromised/hunted/arrest/combat, tension, trespassing_spotted, disguise_compromised, body_found, hitman_in_vision, npc question/exclamation marks, enemies alerted/engaged/in combat counts); live 'objectives' (total/completed/failed/all_completed and a list with index, category primary/secondary/condition, state in_progress/completed/failed, event); nearby (nearest living actors with distance/outfit/is_guard/is_target/pacified, nearest unowned items with position/illegal/firearm, counts); and short hints. 'alerts.status' is derived from live flags/counters (clear, trespassing, trespassing_spotted, suspicious, compromised, searching, hunted) - 'hunted' means guards are actively hunting/engaging, possibly open combat. Use a screenshot for exact HUD text/geometry/prompts. Use radius/actor_limit/item_limit to keep output small.",
+                "description": "Compact one-call situation snapshot for decision making - prefer this over calling get_state/get_player/get_player_inventory/get_actors separately. Returns: scene (stage_name, resource, paused); player (position, hp/max_hp, outfit, held_item with ammo, holding_illegal_item, holding_firearm, auto_holster_illegal); live 'alerts' from the game's AI state (status: clear/trespassing/suspicious/searching/alerted/compromised/hunted/arrest/combat, tension, trespassing_spotted, disguise_compromised, body_found, hitman_in_vision, npc question/exclamation marks, enemies alerted/engaged/in combat counts, and hud_status = the game's exact HUD status line: {available, source, state (1-22), text, text_key}, e.g. state 5 'Clear', 13 'Searching', 8 'Hunting', 3 'Hostile Area' - fills in a few seconds after load ('scanning'), and the status line stays 'Clear' while only the separate TRESPASSING banner shows, so trust alerts.trespassing for that); live 'objectives' (total/completed/failed/all_completed and a list with index, category primary/secondary/condition, state in_progress/completed/failed, event); nearby (nearest living actors with distance/outfit/is_guard/is_target/pacified, nearest unowned items with position/illegal/firearm, counts); trespass_memory (known_legal_nodes/known_restricted_nodes, exact_available/exact_used, exact_legal_nodes/exact_restricted_nodes, source 'exact_zones' or 'learned' - exact = the game's ZTrespassingRuleEntity/disguise-zone evaluation for your current outfit); prompts.primary (heuristic prompt reader, same as get_interaction_prompt); and short hints. 'alerts.status' is derived from live flags/counters (clear, trespassing, trespassing_spotted, suspicious, compromised, searching, hunted) - 'hunted' means guards are actively hunting/engaging, possibly open combat. Use a screenshot for geometry and exact on-screen prompt focus. Use radius/actor_limit/item_limit to keep output small.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {

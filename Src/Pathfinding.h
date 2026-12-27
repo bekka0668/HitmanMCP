@@ -31,8 +31,10 @@ namespace Pathfinding {
         float m_MaxNodeRisk = 0.0f;
         float m_PathLength = 0.0f;
         float m_AddedCost = 0.0f;         // weighted cost - path length
-        int m_KnownRestrictedNodes = 0;   // learned restricted nodes for this outfit
+        int m_KnownRestrictedNodes = 0;   // restricted nodes for this outfit (exact zones when available)
         int m_KnownLegalNodes = 0;
+        bool m_TrespassExact = false;     // labels come from the game's ZTrespassingRuleEntity zones
+        std::string m_TrespassSource = "learned"; // exact_zones / learned
         bool m_BlockedByTrespass = false; // no route without crossing a known restricted node
         std::string m_TopObserver;        // highest-risk observer on the chosen route
         float m_TopObserverRisk = 0.0f;
@@ -55,6 +57,10 @@ namespace Pathfinding {
         int m_KnownLegalNodes = 0;
         int m_KnownRestrictedNodes = 0;
         int m_TotalNodes = 0;
+        bool m_ExactAvailable = false;   // game's ZTrespassingRuleEntity zone evaluation is available
+        bool m_ExactUsed = false;        // counts below came from the exact zone evaluation
+        int m_ExactLegalNodes = 0;
+        int m_ExactRestrictedNodes = 0;
     };
 
     // True when the active scene's reasoning grid is loaded and usable.

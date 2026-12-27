@@ -1,5 +1,7 @@
 #include "Pathfinding.h"
 
+#include "NativeState.h"
+
 #include <Globals.h>
 
 #include <Glacier/TArray.h>
@@ -664,6 +666,53 @@ namespace {
         const auto s_It = g_TrespassByOutfit.find(NormalizeOutfitKey(p_OutfitKey));
         return s_It == g_TrespassByOutfit.end() ? nullptr : &s_It->second;
     }
+
+    // Exact trespass map: labels every nav node with the game's own disguise-zone /
+    // ZTrespassingRuleEntity evaluation for the current outfit. Cached per grid + outfit.
+    const SReasoningGrid* g_ExactGrid = nullptr;
+    std::string g_ExactOutfit;
+    std::vector<uint8_t> g_ExactMap;
+    bool g_ExactBuilt = false;
+
+    const std::vector<uint8_t>* GetExactTrespassMap(const SReasoningGrid* p_Grid, const std::string& p_OutfitKey, const int p_Count) {
+        if (p_Grid == nullptr || p_Count <= 0 || !NativeState::IsTrespassExactAvailable()) {
+            return nullptr;
+        }
+        const std::string s_Outfit = NormalizeOutfitKey(p_OutfitKey);
+        if (g_ExactBuilt && g_ExactGrid == p_Grid && g_ExactOutfit == s_Outfit &&
+            static_cast<int>(g_ExactMap.size()) == p_Count) {
+            return &g_ExactMap;
+        }
+        std::vector<uint8_t> s_Map(static_cast<size_t>(p_Count), 0);
+        bool s_AnyQueried = false;
+        for (int i = 0; i < p_Count; ++i) {
+            const SGWaypoint* s_Node = p_Grid->GetNode(static_cast<unsigned short>(i));
+            if (!s_Node || !IsValidNodePos(s_Node->vPos)) {
+                continue;
+            }
+            bool s_Queried = false;
+            const bool s_Trespassing = NativeState::IsTrespassingAt(ToVec(s_Node->vPos), &s_Queried);
+            if (s_Queried) {
+                s_Map[static_cast<size_t>(i)] = s_Trespassing ? 2 : 1;
+                s_AnyQueried = true;
+            }
+        }
+        if (!s_AnyQueried) {
+            return nullptr;
+        }
+        g_ExactGrid = p_Grid;
+        g_ExactOutfit = s_Outfit;
+        g_ExactMap = std::move(s_Map);
+        g_ExactBuilt = true;
+        return &g_ExactMap;
+    }
+
+    void ClearExactTrespassMap() {
+        g_ExactGrid = nullptr;
+        g_ExactOutfit.clear();
+        g_ExactMap.clear();
+        g_ExactBuilt = false;
+    }
 }
 
 namespace Pathfinding {
@@ -802,7 +851,16 @@ namespace Pathfinding {
             return s_Fail("The reasoning grid has no nodes.");
         }
 
-        const std::vector<uint8_t>* s_TrespassMap = s_AvoidTrespass ? FindTrespassMap(s_Grid, p_Options->m_OutfitKey) : nullptr;
+        const std::vector<uint8_t>* s_ExactMap = s_AvoidTrespass ? GetExactTrespassMap(s_Grid, p_Options->m_OutfitKey, s_Count) : nullptr;
+        const std::vector<uint8_t>* s_TrespassMap = s_ExactMap;
+        if (s_ExactMap != nullptr) {
+            s_Report.m_TrespassExact = true;
+            s_Report.m_TrespassSource = "exact_zones";
+        }
+        else if (s_AvoidTrespass) {
+            s_TrespassMap = FindTrespassMap(s_Grid, p_Options->m_OutfitKey);
+            s_Report.m_TrespassSource = "learned";
+        }
         if (s_TrespassMap != nullptr && static_cast<int>(s_TrespassMap->size()) != s_Count) {
             s_TrespassMap = nullptr;
         }
@@ -957,13 +1015,16 @@ namespace Pathfinding {
                     const SVector3 s_BlockedPos = ToVec(s_Grid->GetNode(static_cast<unsigned short>(s_FirstBlockedNode))->vPos);
                     s_BlockedText = "(" + std::to_string(s_BlockedPos.x) + ", " + std::to_string(s_BlockedPos.y) + ", " + std::to_string(s_BlockedPos.z) + ")";
                 }
-                s_Report.m_Warnings.push_back("Avoided " + std::to_string(s_BlockedEdgesSkipped) + " edges into known restricted nav nodes");
+                s_Report.m_Warnings.push_back("Avoided " + std::to_string(s_BlockedEdgesSkipped) + " edges into " +
+                    (s_Report.m_TrespassExact ? std::string("trespass-zone nav nodes") : std::string("learned restricted nav nodes")));
                 return s_Fail(
-                    "No route avoiding known restricted (trespassing) areas for your current outfit: the search skipped " +
+                    std::string("No route avoiding") + (s_Report.m_TrespassExact ? " trespass-zone (ZTrespassingRuleEntity) nav nodes" : " known restricted (trespassing) areas") +
+                    " for your current outfit: the search skipped " +
                     std::to_string(s_BlockedEdgesSkipped) + " edge(s) into " + std::to_string(s_Report.m_KnownRestrictedNodes) +
-                    " known restricted nav node(s); the first blocked node is at " + s_BlockedText + ". The target (or the only route to it) is inside " +
-                    "an area learned as trespassing for this outfit. Change into a suitable disguise, set avoid_trespass=false (or allow_trespass=true) " +
-                    "to go anyway, or move the target to a legal spot."
+                    (s_Report.m_TrespassExact ? " restricted nav node(s)" : " known restricted nav node(s)") +
+                    "; the first blocked node is at " + s_BlockedText + ". The target (or the only route to it) is inside " +
+                    (s_Report.m_TrespassExact ? "a disguise zone that is trespassing for this outfit." : "an area learned as trespassing for this outfit.") +
+                    " Change into a suitable disguise, set avoid_trespass=false (or allow_trespass=true) to go anyway, or move the target to a legal spot."
                 );
             }
             return s_Fail(
@@ -1101,18 +1162,35 @@ namespace Pathfinding {
     TrespassSummary GetTrespassSummary(const std::string& p_OutfitKey) {
         TrespassSummary s_Summary;
         s_Summary.m_OutfitKey = NormalizeOutfitKey(p_OutfitKey);
+        s_Summary.m_ExactAvailable = NativeState::IsTrespassExactAvailable();
         const SReasoningGrid* s_Grid = GetGrid();
         if (!s_Grid) {
             return s_Summary;
         }
-        s_Summary.m_TotalNodes = GetNodeCount(s_Grid);
+        const int s_Count = GetNodeCount(s_Grid);
+        s_Summary.m_TotalNodes = s_Count;
+        if (const std::vector<uint8_t>* s_Exact = GetExactTrespassMap(s_Grid, p_OutfitKey, s_Count)) {
+            s_Summary.m_ExactUsed = true;
+            for (const uint8_t s_Code : *s_Exact) {
+                if (s_Code == 1) ++s_Summary.m_ExactLegalNodes;
+                else if (s_Code == 2) ++s_Summary.m_ExactRestrictedNodes;
+            }
+        }
         const std::vector<uint8_t>* s_Map = FindTrespassMap(s_Grid, p_OutfitKey);
-        if (!s_Map || static_cast<int>(s_Map->size()) != s_Summary.m_TotalNodes) {
+        if (!s_Map || static_cast<int>(s_Map->size()) != s_Count) {
+            if (s_Summary.m_ExactUsed) {
+                s_Summary.m_KnownLegalNodes = s_Summary.m_ExactLegalNodes;
+                s_Summary.m_KnownRestrictedNodes = s_Summary.m_ExactRestrictedNodes;
+            }
             return s_Summary;
         }
         for (const uint8_t s_Code : *s_Map) {
             if (s_Code == 1) ++s_Summary.m_KnownLegalNodes;
             else if (s_Code == 2) ++s_Summary.m_KnownRestrictedNodes;
+        }
+        if (s_Summary.m_ExactUsed) {
+            s_Summary.m_KnownLegalNodes = s_Summary.m_ExactLegalNodes;
+            s_Summary.m_KnownRestrictedNodes = s_Summary.m_ExactRestrictedNodes;
         }
         return s_Summary;
     }
@@ -1120,5 +1198,6 @@ namespace Pathfinding {
     void ClearTrespassMemory() {
         g_TrespassByOutfit.clear();
         g_TrespassGrid = nullptr;
+        ClearExactTrespassMap();
     }
 }

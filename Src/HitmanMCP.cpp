@@ -24,7 +24,7 @@
 #include <ctime>
 
 namespace {
-    constexpr const char* c_ModVersion = "0.10.0";
+    constexpr const char* c_ModVersion = "0.10.1";
     constexpr int64_t c_DefaultPort = 8765;
     constexpr auto c_ToolCallTimeout = std::chrono::milliseconds(10000);
 

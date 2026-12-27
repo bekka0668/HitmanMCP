@@ -57,14 +57,17 @@ these rules in the MCP `initialize` instructions and exposes the full text via `
     and each actor's `is_enforcer` / `sees_through_disguise` tell you who can see through the
     current outfit (`get_actors` also has `is_potential_enforcer` / `is_dynamic_enforcer`).
     Avoid them, wait for them to pass, or take them out before relying on the disguise.
-  - **Trespass areas are learned per outfit** from the live `trespassing` flag (every
-    `get_situation` and every ~0.8 s while walking); `get_situation.trespass_memory` shows
-    `known_legal_nodes` / `known_restricted_nodes`. Planning refuses to enter nodes learned as
-    restricted for the current outfit; if that leaves no route it fails with
-    `blocked_by_trespass` telling you to change disguise or pass `allow_trespass=true`. If a
-    walk crosses into a not-yet-known restricted area it stops immediately with a
-    `Trespassing detected` error and marks nearby nodes restricted. Unknown areas are still
-    explored live - watch `alerts.trespassing`.
+  - **Trespass areas - exact zone evaluation**: nav nodes are labelled for your current outfit
+    with the game's own `ZTrespassingRuleEntity` / disguise-zone rule query (the same rules as
+    the HUD trespass warning). `get_situation.trespass_memory` shows `exact_available`,
+    `exact_used`, `exact_legal_nodes` / `exact_restricted_nodes`, `source`
+    (`exact_zones` or `learned`); `plan_path`/`walk_to_xyz` report `stealth.trespass_source` /
+    `trespass_exact`. The map is rebuilt when you change outfit. Planning refuses to enter
+    restricted nodes for the current outfit; if that leaves no route it fails with
+    `blocked_by_trespass` telling you to change disguise or pass `allow_trespass=true`. If the
+    exact query is unavailable, the mod falls back to nodes learned per outfit from the live
+    `trespassing` flag (`known_legal_nodes` / `known_restricted_nodes`; a walk crossing into a
+    not-yet-known area stops with `Trespassing detected` and marks nearby nodes).
   - **Dynamic**: while walking the route is replanned every ~0.8 s as actors move (with
     hysteresis), and if the next stretch is watched while your current spot is safe it pauses
     up to 5 s (`stealth.waited_for_clear_ms`, `wait_events`, `replans` in the result). If no
@@ -121,8 +124,13 @@ these rules in the MCP `initialize` instructions and exposes the full text via `
   ...walk flags}` (async job): walks to the body, aims and presses `B` to drag (verified
   `dragging: true`), walks to the nearest registered dump container (or explicit dump
   coordinates; never runs while dragging), aims at the container face, HOLDS `G` (~1.8 s,
-  `[G] DUMP`) and verifies `hidden: true`. If the body was dropped on the way the dump step
-  fails with a hint to drag it again (`B` near the body).
+  `[G] DUMP`) and verifies `hidden: true` (`verified`: `dump_animation_seen` when the game's
+  being-dumped flag was observed, `m_bBodyHidden`, or `drag_ended_after_dump_hold` - the flag
+  is not raised after a closet dump on 3.300.1.0). **Auto-recovery**: if the body is dropped on
+  the way (door, bump, stray `B`), the job notices within ~0.5 s (`get_action_status
+  .drag_recoveries`), walks back to the body, re-drags it and continues (also walks back to the
+  container if it happened at the dump step), up to 3 recoveries; then it fails with a hint to
+  drag it manually (`B` near the body) or use `dump_body` near the container.
 - `run_sequence` also accepts `pickup`, `take_disguise`, `drag_body`, `dump_body` steps.
 - `list_actions {query?, max_distance?, include_subactions?}` lists the scene action manager:
   `opendoor`/`closedoor` (Open/Close/Unlock), `use` (Talk To, Place, Poison, Turn On, Trigger
@@ -184,9 +192,14 @@ these rules in the MCP `initialize` instructions and exposes the full text via `
   combat). It also reports `trespassing`, `trespassing_spotted`, `disguise_compromised`,
   `body_found`, `hitman_in_vision`, `npc_question`/`npc_exclamation`,
   `holding_illegal_weapon`, `disguise_health`, and `counts` (`enemies_alerted`,
-  `enemies_alerted_armed`, `enemies_engaged`, `enemies_in_combat`). `status` is a heuristic
-  (the HUD text is not read directly); use `counts` + a screenshot when you need the exact HUD
-  state. `TRESPASSING` (yellow) = outfit not allowed here; `SEARCHING`/`COMPROMISED`/`HUNTED`/
+  `enemies_alerted_armed`, `enemies_engaged`, `enemies_in_combat`). **`alerts.hud_status` is the
+  game's exact HUD status line** (`{available, source, state (1-22), text, text_key}`, e.g. 5
+  `Clear`, 13 `Searching`, 8 `Hunting`, 3 `Hostile Area`, 16 `Body Found`; `available:false,
+  source:"scanning"` for the first seconds after a load). The TRESPASSING banner is a separate
+  HUD element and does not change the status line (it can read `Clear` while `trespassing` is
+  true) - trust `alerts.trespassing` for that. `status` remains a heuristic derived from
+  flags/counters; use `hud_status`, `counts` and a screenshot for the full picture.
+  `TRESPASSING` (yellow) = outfit not allowed here; `SEARCHING`/`COMPROMISED`/`HUNTED`/
   `COMBAT` = guards are onto you.
 - `get_area_intel` shows your outfit (AI category/flags), people nearby and whether they wear
   the same outfit (a strong hint the disguise is legal here). `list_outfits` lists outfits
@@ -199,8 +212,11 @@ these rules in the MCP `initialize` instructions and exposes the full text via `
   them out if isolated. Stealth routing weights enforcers highest.
 - If you are trespassing: leave the zone, or change into an outfit appropriate for it
   (matching what people/guards wear there). Do not linger, run or hide behind guards in
-  restricted areas. Restricted areas are learned per outfit as you `get_situation`/walk (see
-  `trespass_memory`); default `avoid_trespass=true` makes future routes avoid them.
+  restricted areas. Restricted areas are evaluated for your current outfit with the game's own
+  `ZTrespassingRuleEntity` / disguise-zone rules (see `get_situation.trespass_memory`:
+  `source: "exact_zones"`, `exact_legal_nodes` / `exact_restricted_nodes`, rebuilt when you
+  change outfit; learned nodes are the fallback); default `avoid_trespass=true` makes routes
+  avoid them.
 - If a guard catches you trespassing, the game pauses with an "Escorted Out" popup: press
   `Enter`, comply and walk away. Do not fight or shoot.
 - Getting a disguise the normal way: knock an NPC out and take their outfit.
