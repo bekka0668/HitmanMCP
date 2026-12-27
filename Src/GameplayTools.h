@@ -42,4 +42,9 @@ namespace GameplayTools {
     HeldFirearmInfo GetHeldFirearmInfo();
     nlohmann::json GetHeldItemJson();
     nlohmann::json GetHeldFirearmAmmoJson();
+
+    // Current outfit kit id (used as the key for learned per-outfit trespass nav nodes)
+    // and the player's live trespassing flag.
+    std::string GetPlayerOutfitKey();
+    bool IsPlayerTrespassingNow();
 }

@@ -3,8 +3,12 @@
 #include <Globals.h>
 
 #include <Glacier/TArray.h>
+#include <Glacier/ZActor.h>
 #include <Glacier/ZGrid.h>
 #include <Glacier/ZMath.h>
+#include <Glacier/ZOutfit.h>
+#include <Glacier/ZSpatialEntity.h>
+#include <Glacier/ZString.h>
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -13,6 +17,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -21,6 +26,7 @@
 #include <queue>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -426,6 +432,192 @@ namespace {
         const float s_ZTo = p_Grid->GetNode(static_cast<unsigned short>(p_To))->vPos.z;
         return std::fabs(s_ZFrom - s_ZTo) <= 4.0f;
     }
+
+    // -------------------------------------------------------------------------
+    // Stealth model: live actor observers + learned trespass nodes
+    // -------------------------------------------------------------------------
+    // Detection is approximated with horizontal vision cones:
+    //   enforcer (sees through current disguise): 18 m, 120 deg total, weight 12
+    //   guard / security                         : 16 m, 110 deg total, weight 6
+    //   civilian                                 :  9 m,  90 deg total, weight 2.5
+    // Nodes inside a cone cost distance * (1 + risk); a small proximity bubble (1.5 m)
+    // also costs something even behind an actor. This is deliberately conservative; the
+    // game also uses line-of-sight raycasts, crouch, cover and noise which this does not
+    // model yet, so the route is "low exposure", not a guarantee of never being spotted.
+
+    std::string ToStdPath(const ZString& p_String) {
+        return std::string(p_String.c_str(), p_String.size());
+    }
+
+    struct Observer {
+        SVector3 m_Position{};
+        SVector3 m_Forward{};
+        float m_Range = 0.0f;
+        float m_HalfFovCos = 1.0f;
+        float m_Weight = 0.0f;
+        bool m_Guard = false;
+        bool m_Enforcer = false;
+        std::string m_Name;
+    };
+
+    std::vector<Observer> CollectObservers() {
+        std::vector<Observer> s_Observers;
+        if (!Globals::ActorManager) {
+            return s_Observers;
+        }
+        for (const auto& s_Entry : Globals::ActorManager->m_activatedActors) {
+            ZActor* s_Actor = s_Entry.m_pInterfaceRef;
+            if (!s_Actor || !s_Actor->IsAlive() || s_Actor->IsPacified()) {
+                continue;
+            }
+            const bool s_Enforcer = static_cast<bool>(s_Actor->m_bIsActiveEnforcer);
+            const bool s_Crowd = static_cast<bool>(s_Actor->m_bCrowdCharacter);
+            if (s_Crowd && !s_Enforcer) {
+                continue;
+            }
+            ZEntityRef s_Ref;
+            s_Actor->GetID(s_Ref);
+            ZSpatialEntity* s_Spatial = s_Ref ? s_Ref.QueryInterface<ZSpatialEntity>() : nullptr;
+            if (!s_Spatial) {
+                continue;
+            }
+            const SMatrix s_Matrix = s_Spatial->GetObjectToWorldMatrix();
+            Observer s_Observer;
+            s_Observer.m_Position = SVector3(s_Matrix.Trans.x, s_Matrix.Trans.y, s_Matrix.Trans.z);
+            // Characters face local -YAxis; keep the horizontal heading for the vision cone.
+            s_Observer.m_Forward = SVector3(-s_Matrix.YAxis.x, -s_Matrix.YAxis.y, 0.0f);
+            const float s_FwdLength = s_Observer.m_Forward.Length();
+            if (!(s_FwdLength > 0.01f)) {
+                continue;
+            }
+            s_Observer.m_Forward.x /= s_FwdLength;
+            s_Observer.m_Forward.y /= s_FwdLength;
+            s_Observer.m_Forward.z = 0.0f;
+
+            bool s_Guard = false;
+            if (const ZGlobalOutfitKit* s_Kit = s_Actor->m_rOutfit.m_pInterfaceRef) {
+                const int s_Category = static_cast<int>(s_Kit->m_eOutfitAICategory);
+                const std::string s_Title = ToStdPath(s_Kit->m_sTitle);
+                std::string s_Lower = s_Title;
+                std::transform(s_Lower.begin(), s_Lower.end(), s_Lower.begin(), [](const unsigned char p_Char) { return static_cast<char>(std::tolower(p_Char)); });
+                s_Guard = s_Kit->m_bAuthorityFigure || s_Kit->m_eOutfitType == EOutfitType::eOT_Guard ||
+                    s_Category == 17 || s_Category == 21 || s_Category == 28 || s_Category == 32 || s_Category == 44 || s_Category == 53 || s_Category == 63 ||
+                    s_Lower.find("guard") != std::string::npos || s_Lower.find("security") != std::string::npos || s_Lower.find("bodyguard") != std::string::npos;
+            }
+            s_Observer.m_Guard = s_Guard;
+            s_Observer.m_Enforcer = s_Enforcer;
+            constexpr float c_DegToRad = 0.017453292519943295f;
+            if (s_Enforcer) {
+                s_Observer.m_Range = 18.0f;
+                s_Observer.m_HalfFovCos = std::cos(60.0f * c_DegToRad);
+                s_Observer.m_Weight = 12.0f;
+            }
+            else if (s_Guard) {
+                s_Observer.m_Range = 16.0f;
+                s_Observer.m_HalfFovCos = std::cos(55.0f * c_DegToRad);
+                s_Observer.m_Weight = 6.0f;
+            }
+            else {
+                s_Observer.m_Range = 9.0f;
+                s_Observer.m_HalfFovCos = std::cos(45.0f * c_DegToRad);
+                s_Observer.m_Weight = 2.5f;
+            }
+            s_Observer.m_Name = ToStdPath(s_Actor->GetActorName());
+            if (s_Observer.m_Name.empty()) {
+                s_Observer.m_Name = ToStdPath(s_Actor->m_sActorName);
+            }
+            if (s_Observer.m_Name.empty()) {
+                s_Observer.m_Name = "Unknown actor";
+            }
+            s_Observers.push_back(std::move(s_Observer));
+        }
+        return s_Observers;
+    }
+
+    // Risk at a world position. Detailed flags are optional so the A* loop only pays for
+    // the number it needs.
+    float ComputeRisk(
+        const std::vector<Observer>& p_Observers,
+        const SVector3& p_Position,
+        Pathfinding::ExposureInfo* p_Info = nullptr
+    ) {
+        Pathfinding::ExposureInfo s_Info;
+        s_Info.m_NearestObserverDistance = -1.0f;
+        for (const Observer& s_Observer : p_Observers) {
+            const float s_Dx = p_Position.x - s_Observer.m_Position.x;
+            const float s_Dy = p_Position.y - s_Observer.m_Position.y;
+            const float s_Dist = std::hypot(s_Dx, s_Dy);
+            if (s_Info.m_NearestObserverDistance < 0.0f || s_Dist < s_Info.m_NearestObserverDistance) {
+                s_Info.m_NearestObserverDistance = s_Dist;
+            }
+            if (s_Dist > s_Observer.m_Range || std::fabs(p_Position.z - s_Observer.m_Position.z) > 3.0f) {
+                continue;
+            }
+            const float s_Cos = s_Dist > 0.35f ? (s_Dx * s_Observer.m_Forward.x + s_Dy * s_Observer.m_Forward.y) / s_Dist : 1.0f;
+            const bool s_InCone = s_Cos >= s_Observer.m_HalfFovCos;
+            float s_Risk = 0.0f;
+            if (s_InCone) {
+                const float s_Closeness = 1.0f - s_Dist / s_Observer.m_Range;
+                s_Risk = s_Observer.m_Weight * (0.35f + 0.65f * s_Closeness);
+                if (s_Dist < 1.8f) {
+                    s_Risk += s_Observer.m_Weight * 0.5f;
+                }
+                s_Info.m_InAnyCone = true;
+                if (s_Observer.m_Enforcer) s_Info.m_InEnforcerCone = true;
+                if (s_Observer.m_Guard) s_Info.m_InGuardCone = true;
+                if (!s_Observer.m_Guard && !s_Observer.m_Enforcer) s_Info.m_InCivilianCone = true;
+            }
+            else if (s_Dist < 1.5f) {
+                // Nearby actors can hear/brush past you even outside their cone.
+                s_Risk = s_Observer.m_Weight * 0.25f;
+            }
+            if (s_Risk > 0.0f) {
+                s_Info.m_Risk += s_Risk;
+                if (s_Risk > s_Info.m_TopObserverRisk) {
+                    s_Info.m_TopObserverRisk = s_Risk;
+                    s_Info.m_TopObserver = s_Observer.m_Name;
+                }
+            }
+        }
+        if (p_Info != nullptr) {
+            *p_Info = s_Info;
+        }
+        return s_Info.m_Risk;
+    }
+
+    // Learned trespass memory: node code 0 = unknown, 1 = legal, 2 = restricted.
+    std::unordered_map<std::string, std::vector<uint8_t>> g_TrespassByOutfit;
+    const SReasoningGrid* g_TrespassGrid = nullptr;
+
+    std::string NormalizeOutfitKey(const std::string& p_Key) {
+        return p_Key.empty() ? std::string("default") : p_Key;
+    }
+
+    std::vector<uint8_t>* GetTrespassMapForWrite(const SReasoningGrid* p_Grid, const std::string& p_OutfitKey, const int p_Count) {
+        if (p_Grid == nullptr || p_Count <= 0) {
+            return nullptr;
+        }
+        if (g_TrespassGrid != p_Grid) {
+            g_TrespassByOutfit.clear();
+            g_TrespassGrid = p_Grid;
+        }
+        if (g_TrespassByOutfit.size() > 12) {
+            g_TrespassByOutfit.clear();
+        }
+        std::vector<uint8_t>& s_Map = g_TrespassByOutfit[NormalizeOutfitKey(p_OutfitKey)];
+        if (static_cast<int>(s_Map.size()) != p_Count) {
+            s_Map.assign(static_cast<size_t>(p_Count), 0);
+        }
+        return &s_Map;
+    }
+
+    const std::vector<uint8_t>* FindTrespassMap(const SReasoningGrid* p_Grid, const std::string& p_OutfitKey) {
+        if (p_Grid == nullptr || g_TrespassGrid != p_Grid) {
+            return nullptr;
+        }
+        const auto s_It = g_TrespassByOutfit.find(NormalizeOutfitKey(p_OutfitKey));
+        return s_It == g_TrespassByOutfit.end() ? nullptr : &s_It->second;
+    }
 }
 
 namespace Pathfinding {
@@ -533,11 +725,20 @@ namespace Pathfinding {
         const SVector3& p_From,
         const SVector3& p_To,
         std::vector<SVector3>& p_Points,
-        std::string* p_Error
+        std::string* p_Error,
+        const StealthOptions* p_Options,
+        StealthReport* p_Report
     ) {
-        auto s_Fail = [p_Error](const std::string& p_Message) {
+        const bool s_Stealth = p_Options != nullptr && p_Options->m_Enabled;
+        const bool s_AvoidTrespass = p_Options != nullptr && p_Options->m_AvoidTrespass;
+        StealthReport s_Report;
+        s_Report.m_Enabled = s_Stealth;
+        auto s_Fail = [p_Error, p_Report, &s_Report](const std::string& p_Message) {
             if (p_Error != nullptr) {
                 *p_Error = p_Message;
+            }
+            if (p_Report != nullptr) {
+                *p_Report = s_Report;
             }
             return false;
         };
@@ -550,6 +751,38 @@ namespace Pathfinding {
         if (s_Count <= 0) {
             return s_Fail("The reasoning grid has no nodes.");
         }
+
+        const std::vector<uint8_t>* s_TrespassMap = s_AvoidTrespass ? FindTrespassMap(s_Grid, p_Options->m_OutfitKey) : nullptr;
+        if (s_TrespassMap != nullptr && static_cast<int>(s_TrespassMap->size()) != s_Count) {
+            s_TrespassMap = nullptr;
+        }
+        auto s_TrespassCode = [&](const int p_Node) -> uint8_t {
+            if (s_TrespassMap == nullptr || p_Node < 0 || p_Node >= s_Count) {
+                return 0;
+            }
+            return (*s_TrespassMap)[static_cast<size_t>(p_Node)];
+        };
+        if (s_TrespassMap != nullptr) {
+            for (const uint8_t s_Code : *s_TrespassMap) {
+                if (s_Code == 1) ++s_Report.m_KnownLegalNodes;
+                else if (s_Code == 2) ++s_Report.m_KnownRestrictedNodes;
+            }
+        }
+
+        const std::vector<Observer> s_Observers = s_Stealth ? CollectObservers() : std::vector<Observer>{};
+        s_Report.m_ObserversConsidered = static_cast<int>(s_Observers.size());
+        std::vector<float> s_RiskCache(static_cast<size_t>(s_Count), -1.0f);
+        auto s_RiskOfNode = [&](const int p_Node) -> float {
+            if (!s_Stealth) {
+                return 0.0f;
+            }
+            float& s_Cached = s_RiskCache[static_cast<size_t>(p_Node)];
+            if (s_Cached < 0.0f) {
+                const SGWaypoint* s_Node = s_Grid->GetNode(static_cast<unsigned short>(p_Node));
+                s_Cached = ComputeRisk(s_Observers, ToVec(s_Node->vPos), nullptr);
+            }
+            return s_Cached;
+        };
 
         std::vector<uint8_t> s_Valid(static_cast<size_t>(s_Count), 0);
         for (int i = 0; i < s_Count; ++i) {
@@ -606,6 +839,9 @@ namespace Pathfinding {
         bool s_Found = false;
         int s_Goal = -1;
         int s_Expanded = 0;
+        int s_BlockedEdgesSkipped = 0;
+        int s_FirstBlockedNode = -1;
+        const float s_ExposureScale = p_Options != nullptr ? (std::max)(0.0f, p_Options->m_ExposureScale) : 1.0f;
         while (!s_Open.empty()) {
             const auto [s_F, s_Current] = s_Open.top();
             s_Open.pop();
@@ -628,11 +864,22 @@ namespace Pathfinding {
                 if (!ValidEdge(s_Grid, s_Valid, s_Current, s_Neighbor, s_Count) || s_Closed[static_cast<size_t>(s_Neighbor)]) {
                     continue;
                 }
+                if (s_AvoidTrespass && s_TrespassCode(s_Neighbor) == 2 && s_TrespassCode(s_Current) != 2) {
+                    ++s_BlockedEdgesSkipped;
+                    if (s_FirstBlockedNode < 0) {
+                        s_FirstBlockedNode = s_Neighbor;
+                    }
+                    continue;
+                }
                 const float4& s_NPos = s_Grid->GetNode(static_cast<unsigned short>(s_Neighbor))->vPos;
                 const float s_Dx = s_NPos.x - s_CurrentPos.x;
                 const float s_Dy = s_NPos.y - s_CurrentPos.y;
                 const float s_Dz = s_NPos.z - s_CurrentPos.z;
-                const float s_Cost = std::sqrt(s_Dx * s_Dx + s_Dy * s_Dy + s_Dz * s_Dz);
+                float s_Cost = std::sqrt(s_Dx * s_Dx + s_Dy * s_Dy + s_Dz * s_Dz);
+                if (s_Stealth) {
+                    const float s_Risk = s_RiskOfNode(s_Neighbor);
+                    s_Cost *= 1.0f + (std::min)(s_Risk * s_ExposureScale, 49.0f);
+                }
                 const float s_Tentative = s_G[static_cast<size_t>(s_Current)] + s_Cost;
                 if (s_Tentative < s_G[static_cast<size_t>(s_Neighbor)]) {
                     s_G[static_cast<size_t>(s_Neighbor)] = s_Tentative;
@@ -649,6 +896,22 @@ namespace Pathfinding {
             if (s_Nearest >= 0) {
                 s_NearestText = "(" + std::to_string(s_NearestNodePos.x) + ", " + std::to_string(s_NearestNodePos.y) + ", " +
                     std::to_string(s_NearestNodePos.z) + ")";
+            }
+            if (s_AvoidTrespass && s_BlockedEdgesSkipped > 0) {
+                s_Report.m_BlockedByTrespass = true;
+                std::string s_BlockedText = "unknown";
+                if (s_FirstBlockedNode >= 0 && s_FirstBlockedNode < s_Count) {
+                    const SVector3 s_BlockedPos = ToVec(s_Grid->GetNode(static_cast<unsigned short>(s_FirstBlockedNode))->vPos);
+                    s_BlockedText = "(" + std::to_string(s_BlockedPos.x) + ", " + std::to_string(s_BlockedPos.y) + ", " + std::to_string(s_BlockedPos.z) + ")";
+                }
+                s_Report.m_Warnings.push_back("Avoided " + std::to_string(s_BlockedEdgesSkipped) + " edges into known restricted nav nodes");
+                return s_Fail(
+                    "No route avoiding known restricted (trespassing) areas for your current outfit: the search skipped " +
+                    std::to_string(s_BlockedEdgesSkipped) + " edge(s) into " + std::to_string(s_Report.m_KnownRestrictedNodes) +
+                    " known restricted nav node(s); the first blocked node is at " + s_BlockedText + ". The target (or the only route to it) is inside " +
+                    "an area learned as trespassing for this outfit. Change into a suitable disguise, set avoid_trespass=false (or allow_trespass=true) " +
+                    "to go anyway, or move the target to a legal spot."
+                );
             }
             return s_Fail(
                 "No reachable walkable grid node within " + std::to_string(static_cast<int>(c_GoalRadius)) + " m of (" +
@@ -669,6 +932,52 @@ namespace Pathfinding {
             }
         }
         std::reverse(s_NodePath.begin(), s_NodePath.end());
+
+        // Stealth/exposure report for the chosen route.
+        {
+            SVector3 s_PrevPos = ToVec(s_Grid->GetNode(static_cast<unsigned short>(s_NodePath.front()))->vPos);
+            for (size_t i = 0; i < s_NodePath.size(); ++i) {
+                const SVector3 s_CurPos = ToVec(s_Grid->GetNode(static_cast<unsigned short>(s_NodePath[i]))->vPos);
+                if (i > 0) {
+                    const float s_EdgeX = s_CurPos.x - s_PrevPos.x;
+                    const float s_EdgeY = s_CurPos.y - s_PrevPos.y;
+                    const float s_EdgeZ = s_CurPos.z - s_PrevPos.z;
+                    const float s_EdgeLen = std::sqrt(s_EdgeX * s_EdgeX + s_EdgeY * s_EdgeY + s_EdgeZ * s_EdgeZ);
+                    s_Report.m_PathLength += s_EdgeLen;
+                    if (s_Stealth) {
+                        ExposureInfo s_Info;
+                        ComputeRisk(s_Observers, s_CurPos, &s_Info);
+                        if (s_Info.m_Risk > 0.25f) {
+                            ++s_Report.m_ExposedWaypoints;
+                            s_Report.m_ExposureScore += s_Info.m_Risk * s_EdgeLen;
+                            s_Report.m_MaxNodeRisk = (std::max)(s_Report.m_MaxNodeRisk, s_Info.m_Risk);
+                        }
+                        if (s_Info.m_TopObserverRisk > s_Report.m_TopObserverRisk) {
+                            s_Report.m_TopObserverRisk = s_Info.m_TopObserverRisk;
+                            s_Report.m_TopObserver = s_Info.m_TopObserver;
+                        }
+                    }
+                }
+                s_PrevPos = s_CurPos;
+            }
+            s_Report.m_AddedCost = (std::max)(0.0f, s_G[static_cast<size_t>(s_Goal)] - s_Report.m_PathLength);
+            if (s_Report.m_ExposedWaypoints == 0) {
+                s_Report.m_RiskLevel = "none";
+            }
+            else if (s_Report.m_ExposureScore >= 15.0f) {
+                s_Report.m_RiskLevel = "high";
+            }
+            else if (s_Report.m_ExposureScore >= 5.0f) {
+                s_Report.m_RiskLevel = "medium";
+            }
+            else {
+                s_Report.m_RiskLevel = "low";
+            }
+            if (s_Stealth && s_Report.m_ExposedWaypoints > 0 && !s_Report.m_TopObserver.empty()) {
+                s_Report.m_Warnings.push_back("Route passes through " + std::to_string(s_Report.m_ExposedWaypoints) +
+                    " exposed nav node(s); highest risk observer: " + s_Report.m_TopObserver);
+            }
+        }
 
         // Emit nodes after the start node (the player is already near the start node).
         for (size_t i = 1; i < s_NodePath.size(); ++i) {
@@ -696,6 +1005,67 @@ namespace Pathfinding {
                 p_Points.push_back(s_GoalNodePos);
             }
         }
+        if (p_Report != nullptr) {
+            *p_Report = s_Report;
+        }
         return true;
+    }
+
+    ExposureInfo EvaluateExposure(const SVector3& p_Position, const std::string& p_OutfitKey) {
+        (void)p_OutfitKey;
+        ExposureInfo s_Info;
+        const std::vector<Observer> s_Observers = CollectObservers();
+        ComputeRisk(s_Observers, p_Position, &s_Info);
+        return s_Info;
+    }
+
+    void LearnTrespassAt(const SVector3& p_Position, const bool p_Restricted, const std::string& p_OutfitKey, const float p_Radius) {
+        const SReasoningGrid* s_Grid = GetGrid();
+        if (!s_Grid) {
+            return;
+        }
+        const int s_Count = GetNodeCount(s_Grid);
+        std::vector<uint8_t>* s_Map = GetTrespassMapForWrite(s_Grid, p_OutfitKey, s_Count);
+        if (!s_Map) {
+            return;
+        }
+        const float s_Radius = (std::max)(0.5f, p_Radius);
+        const uint8_t s_Code = p_Restricted ? 2 : 1;
+        for (int i = 0; i < s_Count; ++i) {
+            const SGWaypoint* s_Node = s_Grid->GetNode(static_cast<unsigned short>(i));
+            if (!s_Node || !IsValidNodePos(s_Node->vPos)) {
+                continue;
+            }
+            if (std::fabs(s_Node->vPos.z - p_Position.z) > 2.5f) {
+                continue;
+            }
+            if (std::hypot(s_Node->vPos.x - p_Position.x, s_Node->vPos.y - p_Position.y) <= s_Radius) {
+                (*s_Map)[static_cast<size_t>(i)] = s_Code;
+            }
+        }
+    }
+
+    TrespassSummary GetTrespassSummary(const std::string& p_OutfitKey) {
+        TrespassSummary s_Summary;
+        s_Summary.m_OutfitKey = NormalizeOutfitKey(p_OutfitKey);
+        const SReasoningGrid* s_Grid = GetGrid();
+        if (!s_Grid) {
+            return s_Summary;
+        }
+        s_Summary.m_TotalNodes = GetNodeCount(s_Grid);
+        const std::vector<uint8_t>* s_Map = FindTrespassMap(s_Grid, p_OutfitKey);
+        if (!s_Map || static_cast<int>(s_Map->size()) != s_Summary.m_TotalNodes) {
+            return s_Summary;
+        }
+        for (const uint8_t s_Code : *s_Map) {
+            if (s_Code == 1) ++s_Summary.m_KnownLegalNodes;
+            else if (s_Code == 2) ++s_Summary.m_KnownRestrictedNodes;
+        }
+        return s_Summary;
+    }
+
+    void ClearTrespassMemory() {
+        g_TrespassByOutfit.clear();
+        g_TrespassGrid = nullptr;
     }
 }

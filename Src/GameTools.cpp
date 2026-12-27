@@ -32,7 +32,7 @@
 #include <vector>
 
 namespace {
-    constexpr const char* c_ModVersion = "0.8.0";
+    constexpr const char* c_ModVersion = "0.9.0";
     constexpr float c_Rad2Deg = 57.29577951308232f;
     constexpr float c_Deg2Rad = 0.017453292519943295f;
 
@@ -597,6 +597,9 @@ namespace {
         s_Result["is_target"] = static_cast<bool>(p_Actor->m_bContractTarget);
         s_Result["is_named"] = static_cast<bool>(p_Actor->m_bIsNamedNPC);
         s_Result["is_enforcer"] = static_cast<bool>(p_Actor->m_bIsActiveEnforcer);
+        s_Result["sees_through_disguise"] = static_cast<bool>(p_Actor->m_bIsActiveEnforcer);
+        s_Result["is_potential_enforcer"] = static_cast<bool>(p_Actor->m_bIsPotentialEnforcer);
+        s_Result["is_dynamic_enforcer"] = static_cast<bool>(p_Actor->m_bIsDynamicEnforcer);
         s_Result["is_crowd"] = static_cast<bool>(p_Actor->m_bCrowdCharacter);
 
         nlohmann::json s_Outfit = {
@@ -1078,7 +1081,7 @@ namespace GameTools {
             },
             {
                 "name": "get_actors",
-                "description": "List active NPC actors in the current scene, sorted by distance to the player when a player exists. Returns runtime entity id, runtime actor id, name, position/rotation, distance to the player, hit points, alive/enabled/target/named/enforcer/crowd flags, and outfit. Use 'limit', 'max_distance' (meters) and 'include_dead' to filter.",
+                "description": "List active NPC actors in the current scene, sorted by distance to the player when a player exists. Returns runtime entity id, runtime actor id, name, position/rotation, distance to the player, hit points, alive/enabled/target/named/crowd flags, is_enforcer / sees_through_disguise (true when the actor can see through your CURRENT disguise), is_potential_enforcer, is_dynamic_enforcer, and outfit. Use 'limit', 'max_distance' (meters) and 'include_dead' to filter.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {

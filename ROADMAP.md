@@ -1,6 +1,6 @@
 # HitmanMCP Roadmap
 
-Working notes for what to add or improve next. Current release: **v0.8.0** (57 tools) - ships the v0.8 scope below.
+Working notes for what to add or improve next. Current release: **v0.9.0** (57 tools) - ships the v0.8 + v0.9 scope below.
 
 Focus for the next versions is **reliability and awareness**, not adding more raw tools.
 
@@ -23,15 +23,21 @@ Focus for the next versions is **reliability and awareness**, not adding more ra
 
 Shipped in 0.8.0: `get_situation` (live `alerts` derived from AI flags/counters, live `objectives` via `ZContractObjective` vtable, nearby actors/items, hints), ammo in inventory + `reload` + `shoot` auto-reload and verified rounds fired, `equip_item` by name/firearm, and firearm detection fixed to `IFirearm` only (Fiber Wire is not a gun). Still not done: exact HUD alert text (the SDK tension/attention floats are stale on 3.300.1.0; `alerts.status` is a heuristic) and mission rating / SA violation tracking.
 
-## v0.9 - "Interactions without key-sequence gymnastics"
+## v0.9 - "Stealth-aware navigation" (shipped in 0.9.0)
 
+Shipped in 0.9.0:
+- **Enforcer awareness** - `is_enforcer` / `sees_through_disguise` in `get_situation.nearby`, `get_actors` (plus potential/dynamic flags), `get_area_intel`; warning hints and playbook rules.
+- **Stealth-aware A*** - risk-weighted nav-grid routing around living actors' horizontal vision cones (enforcers 18 m/120 deg weight 12, guards 16 m/110 deg weight 6, civilians 9 m/90 deg weight 2.5, 1.5 m proximity bubble). `stealth`, `wait_if_exposed` (pause up to 5 s when the next stretch is watched), dynamic re-planning every ~0.8 s with hysteresis.
+- **Learned trespass avoidance** - nav nodes are labelled legal/restricted per outfit from the live `trespassing` flag in `get_situation` and while walking; `avoid_trespass=true` (default) blocks entering known restricted nodes and fails with `blocked_by_trespass` when no legal route exists; walking into a new restricted area stops immediately with a `Trespassing detected` error and records the nodes.
+- `plan_path` / `walk_to_xyz` return a `stealth` report (`risk_level`, `exposed_waypoints`, `exposure_score`, `top_observer`, `known_restricted_nodes`, `blocked_by_trespass`, `waited_for_clear_ms`, `replans`, warnings).
+
+Still open for a later release (interaction layer, not stealth):
 - **Doors in pathfinding** - detect doors on the route, open unlocked ones automatically, report locked/blocked doors with the prompt to use.
 - **`pick_up_item`** - walk to a reachable spot, face the item, press `F`, verify it was picked up.
 - **`take_disguise` / `hide_body`** - proper context actions for `T` and body dragging instead of manual key presses.
-- **Smarter walking** - dynamic replanning around NPCs/cars, optional run/crouch, smoother entry into the final approach point.
+- **Optional run/crouch**, smoother entry into the final approach point.
 - **Prompt reader** - expose the current on-screen interaction prompt so the agent knows whether to press `E`, `F`, `G`, `X`, etc.
-
-Targets the failure loops seen in demos: getting stuck, counter pickups, closed doors, and interacting with the right thing.
+- **Line-of-sight raycasts** for the stealth observer model and exact `ZTrespassingRuleEntity` zone evaluation (current trespass map is learned empirically; vision cones ignore walls/cover).
 
 ## v0.10 - "Mission-aware stealth"
 

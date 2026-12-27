@@ -2,6 +2,7 @@
 
 #include "Automation.h"
 #include "InputTools.h"
+#include "Pathfinding.h"
 #include "ToolArgs.h"
 
 #include <Windows.h>
@@ -603,6 +604,8 @@ namespace {
         bool m_Alive = false;
         bool m_IsTarget = false;
         bool m_IsGuard = false;
+        bool m_IsEnforcer = false;          // can see through the player's current disguise
+        bool m_IsPotentialEnforcer = false;
     };
 
     double Distance3D(const SVector3& p_A, const SVector3& p_B) {
@@ -627,6 +630,8 @@ namespace {
             s_Info.m_Name = GetActorNameString(s_Actor);
             s_Info.m_Alive = s_Actor->IsAlive();
             s_Info.m_IsTarget = static_cast<bool>(s_Actor->m_bContractTarget);
+            s_Info.m_IsEnforcer = static_cast<bool>(s_Actor->m_bIsActiveEnforcer);
+            s_Info.m_IsPotentialEnforcer = static_cast<bool>(s_Actor->m_bIsPotentialEnforcer);
             if (s_Actor->m_rOutfit.m_pInterfaceRef) {
                 const ZGlobalOutfitKit* s_Kit = s_Actor->m_rOutfit.m_pInterfaceRef;
                 s_Info.m_OutfitTitle = ToStd(s_Kit->m_sTitle);
@@ -737,6 +742,7 @@ namespace {
                 { "position", Vec3Json(s_Actor.m_Position) },
                 { "distance_to_player", s_PlayerPos.has_value() ? s_Actor.m_PlayerDistance : 0.0 },
                 { "is_target", s_Actor.m_IsTarget },
+                { "is_enforcer", s_Actor.m_IsEnforcer },
                 { "isolated", s_Isolated },
                 { "nearest_other_actor_distance", FiniteOrSentinel(s_NearestOther) },
                 { "nearest_guard_distance", FiniteOrSentinel(s_NearestGuard) },
@@ -795,6 +801,7 @@ namespace {
         std::map<std::string, std::pair<int, double>> s_Groups;
         int s_SameOutfitCount = 0;
         int s_GuardCount = 0;
+        int s_EnforcerCount = 0;
         for (const auto& s_Actor : s_Actors) {
             if (!s_Actor.m_Alive || s_Actor.m_PlayerDistance > s_Radius) {
                 continue;
@@ -806,6 +813,9 @@ namespace {
             }
             if (s_Actor.m_IsGuard) {
                 ++s_GuardCount;
+            }
+            if (s_Actor.m_IsEnforcer) {
+                ++s_EnforcerCount;
             }
             auto& s_Group = s_Groups[s_Actor.m_OutfitTitle.empty() ? "(unknown)" : s_Actor.m_OutfitTitle];
             if (s_Group.first == 0 || s_Actor.m_PlayerDistance < s_Group.second) {
@@ -821,6 +831,8 @@ namespace {
                     { "same_outfit_as_player", s_Same },
                     { "is_guard_outfit", s_Actor.m_IsGuard },
                     { "is_target", s_Actor.m_IsTarget },
+                    { "is_enforcer", s_Actor.m_IsEnforcer },
+                    { "sees_through_disguise", s_Actor.m_IsEnforcer },
                     { "position", Vec3Json(s_Actor.m_Position) }
                 });
             }
@@ -842,6 +854,9 @@ namespace {
         else {
             s_Hint = "No one near you shares your outfit and no guards are within range. You are probably in a public/quiet area; still watch the HUD for TRESPASSING/COMPROMISED when entering new zones.";
         }
+        if (s_EnforcerCount > 0) {
+            s_Hint = "WARNING: " + std::to_string(s_EnforcerCount) + " active enforcer(s) within range can see through your current disguise (listed with is_enforcer/sees_through_disguise=true). Keep out of their sight, wait for them to pass, or take them out before relying on this outfit. " + s_Hint;
+        }
         return {
             { "ok", true },
             { "radius", s_Radius },
@@ -852,6 +867,7 @@ namespace {
             } },
             { "same_outfit_actors_within_radius", s_SameOutfitCount },
             { "guard_outfits_within_radius", s_GuardCount },
+            { "enforcers_within_radius", s_EnforcerCount },
             { "outfit_groups_within_radius", std::move(s_OutfitGroups) },
             { "actors_within_radius", std::move(s_Nearby) },
             { "hint", s_Hint }
@@ -1796,7 +1812,11 @@ namespace {
         };
         int s_LivingActors = 0;
         int s_LivingGuards = 0;
+        int s_LivingEnforcers = 0;
         int s_TargetsAlive = 0;
+        double s_NearestEnforcerDistance = -1.0;
+        std::string s_NearestEnforcerName;
+        std::string s_NearestEnforcerOutfit;
 
         if (s_IncludeActors) {
             const std::vector<NearbyActor> s_Actors = CollectActiveActors(s_PlayerPos);
@@ -1814,6 +1834,14 @@ namespace {
                 if (s_Actor.m_IsGuard) {
                     ++s_LivingGuards;
                 }
+                if (s_Actor.m_IsEnforcer) {
+                    ++s_LivingEnforcers;
+                    if (s_NearestEnforcerDistance < 0.0 || s_Actor.m_PlayerDistance < s_NearestEnforcerDistance) {
+                        s_NearestEnforcerDistance = s_Actor.m_PlayerDistance;
+                        s_NearestEnforcerName = s_Actor.m_Name;
+                        s_NearestEnforcerOutfit = s_Actor.m_OutfitTitle;
+                    }
+                }
                 s_Near.push_back({ s_Actor.m_PlayerDistance, i });
             }
             std::sort(s_Near.begin(), s_Near.end(), [](const ActorEntry& p_A, const ActorEntry& p_B) { return p_A.m_Distance < p_B.m_Distance; });
@@ -1829,12 +1857,26 @@ namespace {
                     { "outfit", s_Actor.m_OutfitTitle },
                     { "is_guard", s_Actor.m_IsGuard },
                     { "is_target", s_Actor.m_IsTarget },
+                    { "is_enforcer", s_Actor.m_IsEnforcer },
+                    { "sees_through_disguise", s_Actor.m_IsEnforcer },
+                    { "is_potential_enforcer", s_Actor.m_IsPotentialEnforcer },
                     { "pacified", s_Actor.m_Actor->IsPacified() }
                 });
             }
         }
         s_Nearby["living_actors_within_radius"] = s_LivingActors;
         s_Nearby["living_guards_within_radius"] = s_LivingGuards;
+        s_Nearby["living_enforcers_within_radius"] = s_LivingEnforcers;
+        if (s_LivingEnforcers > 0) {
+            s_Nearby["nearest_enforcer"] = {
+                { "name", s_NearestEnforcerName },
+                { "outfit", s_NearestEnforcerOutfit },
+                { "distance", s_NearestEnforcerDistance }
+            };
+        }
+        else {
+            s_Nearby["nearest_enforcer"] = nullptr;
+        }
         s_Nearby["targets_alive"] = s_TargetsAlive;
 
         if (s_IncludeItems && Globals::EntityManager && s_PlayerPos.has_value()) {
@@ -1885,6 +1927,20 @@ namespace {
         }
         s_Result["nearby"] = std::move(s_Nearby);
 
+        // Learn restricted/legal nav nodes for the current outfit from the live trespass flag.
+        const std::string s_TrespassOutfitKey = GameplayTools::GetPlayerOutfitKey();
+        if (s_PlayerPos.has_value() && Globals::GameStatsManager != nullptr) {
+            Pathfinding::LearnTrespassAt(*s_PlayerPos, GameplayTools::IsPlayerTrespassingNow(), s_TrespassOutfitKey, 2.5f);
+        }
+        const Pathfinding::TrespassSummary s_TrespassSummary = Pathfinding::GetTrespassSummary(s_TrespassOutfitKey);
+        s_Result["trespass_memory"] = {
+            { "outfit_key", s_TrespassSummary.m_OutfitKey },
+            { "known_legal_nodes", s_TrespassSummary.m_KnownLegalNodes },
+            { "known_restricted_nodes", s_TrespassSummary.m_KnownRestrictedNodes },
+            { "total_nodes", s_TrespassSummary.m_TotalNodes },
+            { "note", "Pathfinding learns which nav nodes are legal/restricted for each outfit from the live trespassing flag. plan_path/walk_to_xyz with avoid_trespass=true (default) refuse to enter nodes learned as restricted; unknown areas are still explored live." }
+        };
+
         nlohmann::json s_Hints = nlohmann::json::array();
         if (s_Held.m_HasItem && s_Held.m_Illegal) {
             s_Hints.push_back("You are holding an ILLEGAL item (red HUD badge). Holster it with holster_item (H) unless you need it right now - holding it visibly can get you spotted or trespassed.");
@@ -1912,6 +1968,13 @@ namespace {
             else if (s_Status == "trespassing_spotted" || s_Status == "trespassing") {
                 s_Hints.push_back("TRESPASSING: your current outfit is not allowed here. Leave the restricted area or get an outfit people wear there (get_area_intel lists nearby outfits).");
             }
+        }
+        if (s_LivingEnforcers > 0) {
+            s_Hints.push_back(
+                "DISGUISE WARNING: " + std::to_string(s_LivingEnforcers) + " active enforcer(s) within " + std::to_string(static_cast<int>(s_Radius)) +
+                " m can see through your current disguise (nearest: " + s_NearestEnforcerName + ", " + s_NearestEnforcerOutfit + ", " +
+                std::to_string(s_NearestEnforcerDistance) + " m). Keep out of their sight, avoid them, or take them out before relying on this outfit."
+            );
         }
         if (s_Result["objectives"]["all_completed"].get<bool>()) {
             s_Hints.push_back("All contract objectives are completed - leave the mission area / reach an exit to finish, unless you still want to explore for a better rating.");
@@ -1966,6 +2029,28 @@ namespace GameplayTools {
 
     nlohmann::json GetHeldFirearmAmmoJson() {
         return AmmoJson(ReadHeldItem().m_Firearm);
+    }
+
+    std::string GetPlayerOutfitKey() {
+        auto s_Local = SDK()->GetLocalPlayer();
+        if (!s_Local || !s_Local.m_pInterfaceRef) {
+            return {};
+        }
+        ZHitman5* s_Hitman = s_Local.m_pInterfaceRef;
+        if (s_Hitman->m_rOutfitKit.m_pInterfaceRef) {
+            const std::string s_KitId = GuidToString(s_Hitman->m_rOutfitKit.m_pInterfaceRef->m_sId);
+            if (!s_KitId.empty()) {
+                return s_KitId;
+            }
+        }
+        return GuidToString(s_Hitman->m_InitialOutfitId);
+    }
+
+    bool IsPlayerTrespassingNow() {
+        if (!Globals::GameStatsManager) {
+            return false;
+        }
+        return static_cast<bool>(Globals::GameStatsManager->m_gameState.m_bTrespassing);
     }
 
     bool IsHoldingFirearm() {

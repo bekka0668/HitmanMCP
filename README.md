@@ -2,7 +2,7 @@
 
 An in-game **MCP (Model Context Protocol) server** for [HITMAN 3](https://store.steampowered.com/app/1659040/) (World of Assassination, game build 3.300.1.0), built as a plugin for [ZHMModSDK](https://github.com/OrfeasZ/ZHMModSDK) 4.2.1.
 
-It lets an AI agent observe and play the local single-player game: input injection, screenshots, pathfinding walking, aiming/shooting, ammo/reload, item equipping, disguises, subduing NPCs, live alerts/objectives, mission intel and more (57 tools) - plus built-in agent rules/playbook so it doesn't do dumb stuff.
+It lets an AI agent observe and play the local single-player game: input injection, screenshots, stealth-aware nav-grid pathfinding (avoids guards/enforcer vision cones and learned trespass areas), aiming/shooting, ammo/reload, item equipping, disguises, subduing NPCs, live alerts/objectives, mission intel and more (57 tools) - plus built-in agent rules/playbook so it doesn't do dumb stuff.
 
 > **Offline / single-player only.** The server binds to `127.0.0.1`. Do not use it to cheat on official online servers.
 
@@ -66,7 +66,7 @@ node Tools/mcp_client.mjs list
 node Tools/mcp_client.mjs call get_state
 ```
 
-Health check: `GET http://127.0.0.1:8765/health` → `{"status":"ok","version":"0.8.0",...}`
+Health check: `GET http://127.0.0.1:8765/health` → `{"status":"ok","version":"0.9.0",...}`
 
 ---
 
@@ -204,7 +204,9 @@ Quick tips for the agent:
 
 - Call `get_agent_guide` at the start of a session.
 - Call `get_state` first; once in a mission, `get_situation` gives one compact snapshot of scene/player, held item + ammo, live **alerts** (clear/trespassing/suspicious/compromised/searching/hunted), live **objectives** (in_progress/completed/failed), nearby actors/items and hints. Use `screenshot` / `get_camera` / `get_actors` when you need the scene itself.
-- Prefer `walk_to_xyz` over teleporting; it plans over the game's nav grid and works across floors/stairs. Targets that are not on the walkable floor (items on counters/tables/planks) snap to the nearest reachable nav node on your side (`snapped_to_node: true`, then press F to pick up); stuck walks back up + sidestep and re-plan automatically.
+- Prefer `walk_to_xyz` over teleporting; it plans over the game's nav grid and works across floors/stairs. It is **stealth-aware by default** (`stealth=true`, `avoid_trespass=true`, `wait_if_exposed=true`): A* weights nav nodes inside living actors' vision cones (active enforcers highest, then guards, then civilians), avoids nav nodes learned as trespassing for your current outfit, re-plans as actors move, and pauses briefly when the next stretch is watched. `plan_path` previews the route with a `stealth` report (`risk_level`, `exposed_waypoints`, `exposure_score`, `top_observer`, `known_restricted_nodes`, `blocked_by_trespass`). If no legal route exists, change disguise or pass `allow_trespass=true`; `stealth=false` gives the old shortest-distance route. Targets that are not on the walkable floor (items on counters/tables/planks) snap to the nearest reachable nav node on your side (`snapped_to_node: true`, then press F to pick up); stuck walks back up + sidestep and re-plan automatically.
+- **Enforcers see through disguises**: `get_situation.nearby.living_enforcers_within_radius` / `nearest_enforcer`, `get_actors` (`is_enforcer` / `sees_through_disguise`) and `get_area_intel.enforcers_within_radius` tell you who recognizes you in the current outfit. Avoid them, wait them out, or take them out.
+- **Trespass memory**: restricted nav nodes are learned per outfit from the live `trespassing` flag (`get_situation.trespass_memory`). Planning avoids them; crossing into a new restricted area makes the walk stop with a `Trespassing detected` error and marks nearby nodes restricted. Unknown areas are still explored live. Vision cones are a geometric approximation (no wall/cover raycasts or crouch/noise model) - a planning aid, not a guarantee.
 - Automation tools start a job and return immediately - poll `get_action_status` until `done` or `failed`. `equip_item` (equip an inventory item by name, or `firearm: true` for any gun) is also async.
 - Before sneaking/subduing, check `get_area_intel` (outfits) and `find_subdue_targets` / `subdue_actor` with `dry_run: true` (witnesses).
 - `get_player_inventory` / `get_situation` show the item in hand, whether it is an **illegal item** (red HUD badge) or a **firearm**, and live gun ammo (`in_magazine`, `magazine_capacity`, `in_pocket`). Items are never holstered automatically by default (`auto_holster_illegal = false`); use `holster_item` (H) at any time to put one away, or opt in with `auto_holster_illegal = true`.

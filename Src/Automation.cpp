@@ -137,6 +137,12 @@ namespace {
         bool m_Run = false;
         bool m_TeleportIfStuck = false;
         bool m_UsePathfinding = false;
+        // Stealth-aware pathfinding (walk_xyz only): risk-weighted A* around actor vision
+        // cones, avoid nav nodes learned as trespassing for the current outfit, and pause
+        // briefly when the next stretch is watched.
+        bool m_Stealth = false;
+        bool m_AvoidTrespass = false;
+        bool m_WaitIfExposed = false;
 
         // AimAt / Shoot
         TargetSpec m_Target;
@@ -213,6 +219,16 @@ namespace {
         size_t m_PathIndex = 0;
         bool m_PathReady = false;
         int m_PathGenerationMs = 0;
+        // Stealth walk bookkeeping (walk_xyz only).
+        Pathfinding::StealthReport m_StealthReport;
+        bool m_HasStealthReport = false;
+        bool m_WasTrespassing = false;
+        uint64_t m_NextStealthUpdate = 0;
+        uint64_t m_WaitStartedAt = 0;
+        uint64_t m_TotalWaitedMs = 0;
+        uint64_t m_WaitCooldownUntil = 0;
+        int m_StealthReplans = 0;
+        int m_WaitEvents = 0;
         // Smooth turn controller state (per-frame).
         uint64_t m_LastTickAt = 0;
         float m_AccX = 0.0f;
@@ -452,6 +468,14 @@ namespace {
             s_Step.m_Run = ToolArgs::Bool(p_Obj, "run", false, false);
             s_Step.m_TeleportIfStuck = s_Pathfind ? false : ToolArgs::Bool(p_Obj, "teleport_if_stuck", false, false);
             s_Step.m_TimeoutMs = ToolArgs::ClampedInt(p_Obj, "timeout_ms", s_Pathfind ? 60000 : 30000, 100, 600000);
+            if (s_Pathfind) {
+                s_Step.m_Stealth = ToolArgs::Bool(p_Obj, "stealth", false, true);
+                s_Step.m_AvoidTrespass = ToolArgs::Bool(p_Obj, "avoid_trespass", false, true);
+                if (ToolArgs::Has(p_Obj, "allow_trespass")) {
+                    s_Step.m_AvoidTrespass = !ToolArgs::Bool(p_Obj, "allow_trespass", true, false);
+                }
+                s_Step.m_WaitIfExposed = ToolArgs::Bool(p_Obj, "wait_if_exposed", false, true);
+            }
             return s_Step;
         }
         if (s_Type == "aim_at") {
@@ -707,6 +731,43 @@ namespace {
         return s_Result;
     }
 
+    Pathfinding::StealthOptions MakeStealthOptions(const Step& p_Step, const std::string& p_OutfitKey) {
+        Pathfinding::StealthOptions s_Options;
+        s_Options.m_Enabled = p_Step.m_UsePathfinding && p_Step.m_Stealth;
+        s_Options.m_AvoidTrespass = p_Step.m_UsePathfinding && p_Step.m_AvoidTrespass;
+        s_Options.m_OutfitKey = p_OutfitKey;
+        s_Options.m_ExposureScale = 1.0f;
+        return s_Options;
+    }
+
+    nlohmann::json StealthReportJson(const StepState& p_State, const bool p_Enabled, const bool p_AvoidTrespass) {
+        const Pathfinding::StealthReport& s_Report = p_State.m_StealthReport;
+        nlohmann::json s_Json = {
+            { "enabled", p_Enabled },
+            { "avoid_trespass", p_AvoidTrespass },
+            { "risk_level", s_Report.m_RiskLevel },
+            { "exposed_waypoints", s_Report.m_ExposedWaypoints },
+            { "exposure_score", s_Report.m_ExposureScore },
+            { "max_node_risk", s_Report.m_MaxNodeRisk },
+            { "observers_considered", s_Report.m_ObserversConsidered },
+            { "path_length", s_Report.m_PathLength },
+            { "added_cost", s_Report.m_AddedCost },
+            { "known_legal_nodes", s_Report.m_KnownLegalNodes },
+            { "known_restricted_nodes", s_Report.m_KnownRestrictedNodes },
+            { "waited_for_clear_ms", p_State.m_TotalWaitedMs },
+            { "wait_events", p_State.m_WaitEvents },
+            { "replans", p_State.m_StealthReplans }
+        };
+        if (!s_Report.m_TopObserver.empty()) {
+            s_Json["top_observer"] = s_Report.m_TopObserver;
+            s_Json["top_observer_risk"] = s_Report.m_TopObserverRisk;
+        }
+        if (!s_Report.m_Warnings.empty()) {
+            s_Json["warnings"] = s_Report.m_Warnings;
+        }
+        return s_Json;
+    }
+
     TickResult TickWalk(Step& p_Step, StepState& p_State, const uint64_t p_Now) {
         if (p_State.m_Stage == 0) {
             p_State.m_Stage = 1;
@@ -744,14 +805,25 @@ namespace {
             if (!p_State.m_PathReady) {
                 std::vector<SVector3> s_Path;
                 std::string s_PathError;
+                Pathfinding::StealthReport s_Report;
                 const uint64_t s_PathStart = GetTickCount64();
-                if (!Pathfinding::FindPath(s_Position, SVector3(p_Step.m_Tx, p_Step.m_Ty, p_Step.m_Tz), s_Path, &s_PathError)) {
+                const Pathfinding::StealthOptions s_Options = MakeStealthOptions(p_Step, GameplayTools::GetPlayerOutfitKey());
+                if (!Pathfinding::FindPath(s_Position, SVector3(p_Step.m_Tx, p_Step.m_Ty, p_Step.m_Tz), s_Path, &s_PathError, &s_Options, &s_Report)) {
                     return Fail("Pathfinding failed: " + s_PathError);
                 }
                 p_State.m_PathPoints = std::move(s_Path);
                 p_State.m_PathIndex = 0;
                 p_State.m_PathReady = true;
                 p_State.m_PathGenerationMs = static_cast<int>(GetTickCount64() - s_PathStart);
+                p_State.m_StealthReport = s_Report;
+                p_State.m_HasStealthReport = true;
+                p_State.m_WasTrespassing = GameplayTools::IsPlayerTrespassingNow();
+                p_State.m_NextStealthUpdate = p_Now + 800;
+                p_State.m_WaitStartedAt = 0;
+                p_State.m_TotalWaitedMs = 0;
+                p_State.m_WaitCooldownUntil = 0;
+                p_State.m_StealthReplans = 0;
+                p_State.m_WaitEvents = 0;
                 // Restart the stuck timer from the moment the path is ready.
                 p_State.m_AnchorPos = s_Position;
                 p_State.m_AnchorAt = p_Now;
@@ -763,6 +835,78 @@ namespace {
                 p_State.m_ApproachBestDist = 1e9f;
                 p_State.m_ApproachBestAt = p_Now;
             }
+
+            // Periodic stealth update: learn trespass labels from the live flag, stop if we
+            // just crossed into a restricted area, and re-plan when actor movement makes a
+            // safer route available (or changes the first waypoint).
+            if (p_State.m_NextStealthUpdate != 0 && p_Now >= p_State.m_NextStealthUpdate) {
+                p_State.m_NextStealthUpdate = p_Now + 800;
+                const std::string s_OutfitKey = GameplayTools::GetPlayerOutfitKey();
+                const bool s_RestrictedNow = GameplayTools::IsPlayerTrespassingNow();
+                Pathfinding::LearnTrespassAt(s_Position, s_RestrictedNow, s_OutfitKey, 2.5f);
+                if (p_Step.m_AvoidTrespass) {
+                    if (p_State.m_WasTrespassing && !s_RestrictedNow) {
+                        p_State.m_WasTrespassing = false;
+                    }
+                    else if (!p_State.m_WasTrespassing && s_RestrictedNow) {
+                        ReleaseMoveKeys(p_State);
+                        const Pathfinding::TrespassSummary s_Trespass = Pathfinding::GetTrespassSummary(s_OutfitKey);
+                        return Fail(
+                            "Trespassing detected at (" + std::to_string(s_Position.x) + ", " + std::to_string(s_Position.y) + ", " + std::to_string(s_Position.z) +
+                            ") while walking: your current outfit is not allowed here. The nearby nav nodes were just marked as restricted for this outfit (" +
+                            std::to_string(s_Trespass.m_KnownRestrictedNodes) +
+                            " known restricted node(s)); future plan_path/walk_to_xyz calls will route around them. Change into a suitable disguise (get_area_intel / list_outfits), " +
+                            "retreat to a legal area, or pass allow_trespass=true (avoid_trespass=false) to go through anyway."
+                        );
+                    }
+                }
+                if (p_Step.m_Stealth || p_Step.m_AvoidTrespass) {
+                    std::vector<SVector3> s_NewPath;
+                    std::string s_NewError;
+                    Pathfinding::StealthReport s_NewReport;
+                    const Pathfinding::StealthOptions s_Options = MakeStealthOptions(p_Step, s_OutfitKey);
+                    const uint64_t s_PlanStart = GetTickCount64();
+                    if (Pathfinding::FindPath(s_Position, SVector3(p_Step.m_Tx, p_Step.m_Ty, p_Step.m_Tz), s_NewPath, &s_NewError, &s_Options, &s_NewReport)) {
+                        const SVector3 s_OldFirst = p_State.m_PathIndex < p_State.m_PathPoints.size()
+                            ? p_State.m_PathPoints[p_State.m_PathIndex] : SVector3(p_Step.m_Tx, p_Step.m_Ty, p_Step.m_Tz);
+                        const SVector3 s_NewFirst = s_NewPath.empty()
+                            ? SVector3(p_Step.m_Tx, p_Step.m_Ty, p_Step.m_Tz) : s_NewPath.front();
+                        const float s_FirstDelta = std::hypot(s_OldFirst.x - s_NewFirst.x, s_OldFirst.y - s_NewFirst.y);
+                        const bool s_FirstChanged = s_FirstDelta > 0.75f || std::abs(s_OldFirst.z - s_NewFirst.z) > 1.0f;
+                        // Hysteresis: only swap paths when the new one is clearly safer (so small
+                        // actor movements / tie-breaking do not make the walk oscillate between
+                        // two equally good routes), or when our next step is currently watched
+                        // and the new route starts somewhere meaningfully less exposed.
+                        const bool s_NewMeaningfullySafer =
+                            s_NewReport.m_ExposedWaypoints + 1 < p_State.m_StealthReport.m_ExposedWaypoints ||
+                            (s_NewReport.m_ExposedWaypoints <= p_State.m_StealthReport.m_ExposedWaypoints &&
+                                s_NewReport.m_ExposureScore + 6.0f < p_State.m_StealthReport.m_ExposureScore);
+                        const float s_OldNextRisk = Pathfinding::EvaluateExposure(s_OldFirst, s_OutfitKey).m_Risk;
+                        const float s_NewNextRisk = Pathfinding::EvaluateExposure(s_NewFirst, s_OutfitKey).m_Risk;
+                        const bool s_EscapeDanger = s_OldNextRisk >= 4.0f && s_NewNextRisk + 1.5f < s_OldNextRisk;
+                        if (s_FirstChanged && (s_NewMeaningfullySafer || s_EscapeDanger)) {
+                            p_State.m_PathPoints = std::move(s_NewPath);
+                            p_State.m_PathIndex = 0;
+                            p_State.m_PathReady = true;
+                            p_State.m_PathGenerationMs = static_cast<int>(GetTickCount64() - s_PlanStart);
+                            p_State.m_StealthReport = s_NewReport;
+                            p_State.m_HasStealthReport = true;
+                            ++p_State.m_StealthReplans;
+                            p_State.m_WaitStartedAt = 0;
+                            p_State.m_AnchorPos = s_Position;
+                            p_State.m_AnchorAt = p_Now;
+                            p_State.m_NextStuckCheck = p_Now + 1200;
+                            p_State.m_BestDist = 1e9f;
+                            p_State.m_BestAt = p_Now;
+                            p_State.m_BestPathIndex = -1;
+                            p_State.m_ApproachAt = 0;
+                            p_State.m_ApproachBestDist = 1e9f;
+                            p_State.m_ApproachBestAt = p_Now;
+                        }
+                    }
+                }
+            }
+
             // Advance past intermediate waypoints once we are close to them OR once they
             // are behind us relative to the direction of travel (so skipped/smoothed corners
             // never cause orbiting around an unticked waypoint).
@@ -892,6 +1036,7 @@ namespace {
                 s_Done["path_waypoints"] = static_cast<int>(p_State.m_PathPoints.size());
                 s_Done["path_waypoint_index"] = static_cast<int>(p_State.m_PathIndex);
                 s_Done["path_plan_ms"] = p_State.m_PathGenerationMs;
+                s_Done["stealth"] = StealthReportJson(p_State, p_Step.m_Stealth, p_Step.m_AvoidTrespass);
                 // If the requested spot is not on the walkable floor (e.g. an item on a counter/
                 // table/plank, or inside an obstacle), the path ends at the nearest reachable node.
                 s_Done["snapped_to_node"] = s_Snapped;
@@ -937,6 +1082,45 @@ namespace {
                 }
             }
             return Running();
+        }
+
+        // Stealth courtesy: if the next stretch is inside a guard/enforcer vision cone while
+        // our current spot is safe, stand still for up to 5 seconds to let the patrol turn or
+        // walk past; then continue (with a short cooldown so we never wait forever).
+        if (p_Step.m_UsePathfinding && p_Step.m_Stealth && p_Step.m_WaitIfExposed && !s_Approaching) {
+            const std::string s_OutfitKey = GameplayTools::GetPlayerOutfitKey();
+            const Pathfinding::ExposureInfo s_Here = Pathfinding::EvaluateExposure(s_Position, s_OutfitKey);
+            const Pathfinding::ExposureInfo s_Ahead = Pathfinding::EvaluateExposure(s_SteerTarget, s_OutfitKey);
+            const bool s_AheadDanger = s_Ahead.m_InGuardCone || s_Ahead.m_InEnforcerCone || s_Ahead.m_Risk >= 4.0f;
+            const bool s_HereSafe = !s_Here.m_InGuardCone && !s_Here.m_InEnforcerCone && s_Here.m_Risk < 2.0f;
+            constexpr uint64_t c_MaxWaitMs = 5000;
+            if (p_State.m_WaitStartedAt != 0) {
+                if (!s_AheadDanger || s_Dist2D <= 0.9f || (p_Now - p_State.m_WaitStartedAt) >= c_MaxWaitMs) {
+                    p_State.m_TotalWaitedMs += p_Now - p_State.m_WaitStartedAt;
+                    p_State.m_WaitStartedAt = 0;
+                    p_State.m_WaitCooldownUntil = p_Now + 2500;
+                }
+                else {
+                    ReleaseMoveKeys(p_State);
+                    p_State.m_AnchorPos = s_Position;
+                    p_State.m_AnchorAt = p_Now;
+                    p_State.m_NextStuckCheck = p_Now + 900;
+                    p_State.m_BestDist = 1e9f;
+                    p_State.m_BestAt = p_Now;
+                    return Running();
+                }
+            }
+            else if (s_HereSafe && s_AheadDanger && s_Dist2D > 1.0f && p_Now >= p_State.m_WaitCooldownUntil) {
+                p_State.m_WaitStartedAt = p_Now;
+                ++p_State.m_WaitEvents;
+                ReleaseMoveKeys(p_State);
+                p_State.m_AnchorPos = s_Position;
+                p_State.m_AnchorAt = p_Now;
+                p_State.m_NextStuckCheck = p_Now + 900;
+                p_State.m_BestDist = 1e9f;
+                p_State.m_BestAt = p_Now;
+                return Running();
+            }
         }
 
         CameraView s_Camera;
@@ -1788,13 +1972,46 @@ namespace Automation {
             );
             std::vector<SVector3> s_Points;
             std::string s_Error;
+            const bool s_Stealth = ToolArgs::Bool(p_Arguments, "stealth", false, true);
+            bool s_AvoidTrespass = ToolArgs::Bool(p_Arguments, "avoid_trespass", false, true);
+            if (ToolArgs::Has(p_Arguments, "allow_trespass")) {
+                s_AvoidTrespass = !ToolArgs::Bool(p_Arguments, "allow_trespass", true, false);
+            }
+            Pathfinding::StealthOptions s_Options;
+            s_Options.m_Enabled = s_Stealth;
+            s_Options.m_AvoidTrespass = s_AvoidTrespass;
+            s_Options.m_OutfitKey = GameplayTools::GetPlayerOutfitKey();
+            s_Options.m_ExposureScale = 1.0f;
+            Pathfinding::StealthReport s_Report;
             const uint64_t s_T0 = GetTickCount64();
-            const bool s_Ok = Pathfinding::FindPath(s_From, s_To, s_Points, &s_Error);
+            const bool s_Ok = Pathfinding::FindPath(s_From, s_To, s_Points, &s_Error, &s_Options, &s_Report);
+            nlohmann::json s_StealthJson = {
+                { "enabled", s_Stealth },
+                { "avoid_trespass", s_AvoidTrespass },
+                { "risk_level", s_Report.m_RiskLevel },
+                { "exposed_waypoints", s_Report.m_ExposedWaypoints },
+                { "exposure_score", s_Report.m_ExposureScore },
+                { "max_node_risk", s_Report.m_MaxNodeRisk },
+                { "observers_considered", s_Report.m_ObserversConsidered },
+                { "path_length", s_Report.m_PathLength },
+                { "added_cost", s_Report.m_AddedCost },
+                { "known_legal_nodes", s_Report.m_KnownLegalNodes },
+                { "known_restricted_nodes", s_Report.m_KnownRestrictedNodes },
+                { "blocked_by_trespass", s_Report.m_BlockedByTrespass }
+            };
+            if (!s_Report.m_TopObserver.empty()) {
+                s_StealthJson["top_observer"] = s_Report.m_TopObserver;
+                s_StealthJson["top_observer_risk"] = s_Report.m_TopObserverRisk;
+            }
+            if (!s_Report.m_Warnings.empty()) {
+                s_StealthJson["warnings"] = s_Report.m_Warnings;
+            }
             nlohmann::json s_Out = {
                 { "ok", s_Ok },
                 { "from", VecJson(s_From) },
                 { "to", VecJson(s_To) },
-                { "plan_ms", GetTickCount64() - s_T0 }
+                { "plan_ms", GetTickCount64() - s_T0 },
+                { "stealth", std::move(s_StealthJson) }
             };
             if (!s_Ok) {
                 s_Out["error"] = s_Error;
@@ -1912,7 +2129,8 @@ namespace Automation {
     }
 
     nlohmann::json ListTools() {
-        return nlohmann::json::parse(R"JSON([
+        // Split into two parse calls: MSVC truncates a single string literal at 16380 chars.
+        nlohmann::json s_Tools = nlohmann::json::parse(R"JSON([
             {
                 "name": "walk_to",
                 "description": "Start an automated STRAIGHT-LINE walking/running task that steers the camera with injected mouse movement and holds W (plus Shift when run=true) until the player reaches the X/Y target (no obstacle avoidance). For anything beyond a short clear hop use walk_to_xyz instead, which pathfinds over the game's nav grid around obstacles and stairs. Runs asynchronously on the game thread; returns a task status immediately. Poll get_action_status until state is done, failed, or cancelled. Uses closed-loop feedback from live player/camera state and adaptive mouse sensitivity. If Z is supplied, X/Y arrival with a very different Z is reported as failure (wrong floor). Requires gameplay to be unpaused and the game window to be foreground-capable.",
@@ -1933,7 +2151,7 @@ namespace Automation {
             },
             {
                 "name": "walk_to_xyz",
-                "description": "PREFERRED walking tool. Starts an asynchronous pathfinding walk to a 3D coordinate (x, y, z) WITHOUT teleporting: it runs A* over the game's own reasoning-grid waypoint graph (the nav graph HITMAN AI uses), picking the reachable grid node within ~2 m of the target that has the shortest walkable path from the player (z selects the floor), so it routes around walls, cars, barriers and across stairs/floors automatically. The player follows the returned grid path leg by leg, steering smoothly with injected W/Shift and mouse movement. Targets that are NOT on the walkable floor - e.g. items lying on a counter, table or plank, or points inside geometry - are never walked into: the walk stops at the nearest reachable grid node on the player's side and the result reports snapped_to_node:true, snap_reason, distance_to_requested_xy, floor_z and a hint (you are then usually within pickup range - press F). Stuck detection is progress-based: if you stop moving or stop getting closer for a few seconds it backs up + sidesteps, re-plans the path from the new position, retries up to 4 times and then fails with the position/waypoint in the error. Returns a task status immediately; poll get_action_status until done/failed. Use plan_path first to preview the route, and walk_to (straight line) only for short unobstructed hops.",
+                "description": "PREFERRED walking tool. Starts an asynchronous pathfinding walk to a 3D coordinate (x, y, z) WITHOUT teleporting: A* over the game's reasoning-grid waypoint graph (z selects the floor), routing around walls/cars/barriers and across stairs/floors. STEALTH-AWARE BY DEFAULT (stealth=true): risk-weighted A* prefers routes outside nearby living actors' vision cones (active enforcers who see through your disguise weighted 12, guards 6, civilians 2.5; seen range 18/16/9 m), refuses to enter nav nodes learned as restricted for your current outfit (avoid_trespass=true; areas are learned from the live trespassing flag in get_situation and while walking), replans every ~0.8 s as actors move, and pauses up to 5 s when the next stretch is watched while your current spot is safe (wait_if_exposed=true). If it crosses into a restricted area it stops with a trespassing error and marks the nearby nav nodes as restricted for that outfit. Set stealth=false for plain shortest-distance routing, avoid_trespass=false (or allow_trespass=true) to allow restricted areas, wait_if_exposed=false to never pause. Targets that are NOT on the walkable floor (items on counters/tables/planks) snap to the nearest reachable grid node (snapped_to_node:true, snap_reason, hint). Stuck detection: no movement / no progress for a few seconds -> backs up + sidesteps, re-plans, up to 4 retries. Result includes a 'stealth' report (risk_level, exposed_waypoints, exposure_score, known_legal_nodes, known_restricted_nodes, waited_for_clear_ms, replans, top_observer, warnings). Returns a task status immediately; poll get_action_status until done/failed. Use plan_path to preview the route and its stealth report.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -1942,7 +2160,11 @@ namespace Automation {
                         "z": { "type": "number", "description": "Target world Z (meters) - selects the floor to path to (required)." },
                         "tolerance": { "type": "number", "minimum": 0.05, "maximum": 50, "description": "Stop within this horizontal distance of the final point (meters). Default 0.55." },
                         "run": { "type": "boolean", "description": "Hold Shift to run along the path. Default false." },
-                        "timeout_ms": { "type": "integer", "minimum": 100, "maximum": 600000, "description": "Maximum real time for the whole walk. Default 60000." }
+                        "timeout_ms": { "type": "integer", "minimum": 100, "maximum": 600000, "description": "Maximum real time for the whole walk. Default 60000." },
+                        "stealth": { "type": "boolean", "description": "Risk-weighted A* around actor vision cones + dynamic replanning + waiting. Default true." },
+                        "avoid_trespass": { "type": "boolean", "description": "Refuse to enter nav nodes learned as restricted for your current outfit. Default true." },
+                        "allow_trespass": { "type": "boolean", "description": "When true, overrides avoid_trespass to false (go through restricted areas). Default false." },
+                        "wait_if_exposed": { "type": "boolean", "description": "Pause up to 5 s when the next stretch is watched while your current spot is safe. Default true." }
                     },
                     "required": [ "x", "y", "z" ],
                     "additionalProperties": false
@@ -1950,13 +2172,16 @@ namespace Automation {
             },
             {
                 "name": "plan_path",
-                "description": "Synchronously compute (but do not walk) a reasoning-grid pathfinding route from the player's current position to (x, y, z). Returns waypoint_count, path_length_m, plan time, and the waypoint list (world coordinates). Use it to preview/validate a route or to log waypoints; then call walk_to_xyz to actually walk it.",
+                "description": "Synchronously compute (but do not walk) a STEALTH-AWARE reasoning-grid route from the player's current position to (x, y, z). Returns waypoint_count, path_length_m, plan time, waypoints, and a 'stealth' report: risk_level (none/low/medium/high), exposed_waypoints, exposure_score, max_node_risk, top_observer, known_legal_nodes/known_restricted_nodes, blocked_by_trespass and warnings. By default stealth=true (risk-weighted A* around actor vision cones; enforcers see through your disguise, guards are high risk, civilians minor) and avoid_trespass=true (refuses to enter nav nodes learned as restricted for your current outfit; if no legal route exists it fails with blocked_by_trespass=true and explains why). Use it before walking to check whether a route crosses an enforcer/guard cone or a restricted area; then call walk_to_xyz with the same flags.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "x": { "type": "number" },
                         "y": { "type": "number" },
-                        "z": { "type": "number", "description": "Z selects the destination floor." }
+                        "z": { "type": "number", "description": "Z selects the destination floor." },
+                        "stealth": { "type": "boolean", "description": "Risk-weighted routing around actor vision cones. Default true." },
+                        "avoid_trespass": { "type": "boolean", "description": "Block nav nodes learned as restricted for your current outfit. Default true." },
+                        "allow_trespass": { "type": "boolean", "description": "When true, overrides avoid_trespass to false. Default false." }
                     },
                     "required": [ "x", "y", "z" ],
                     "additionalProperties": false
@@ -1966,7 +2191,10 @@ namespace Automation {
                 "name": "nav_grid_info",
                 "description": "Report statistics about the active scene's reasoning grid (AI nav waypoint graph): node count, valid nodes, edge count, spacing, bounds and layer indices. available=false means the grid is not loaded in the current scene.",
                 "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
-            },
+            }
+        ])JSON");
+
+        const nlohmann::json s_MoreTools = nlohmann::json::parse(R"JSON([
             {
                 "name": "walk_path",
                 "description": "Start an automated task that walks through a list of waypoints in order using the straight-line walk_to controller. Useful for manual fine waypoints; for obstacle/floor routing prefer walk_to_xyz (automatic A* pathfinding). Same async/polling model as walk_to.",
@@ -2074,5 +2302,10 @@ namespace Automation {
                 "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
             }
         ])JSON");
+
+        for (const auto& s_Tool : s_MoreTools) {
+            s_Tools.push_back(s_Tool);
+        }
+        return s_Tools;
     }
 }

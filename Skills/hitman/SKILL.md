@@ -43,9 +43,40 @@ these rules in the MCP `initialize` instructions and exposes the full text via `
     to climb onto the counter and never keep retrying the same target unchanged.
   - Stuck handling: no movement / no progress for a few seconds -> backs up + sidesteps,
     re-plans from the new position, retries up to 4 times, then fails with position/waypoint.
-- `plan_path {x, y, z}` previews the route; `nav_grid_info` shows grid status. If the grid is
-  still being located after a load, retry shortly.
-- `walk_to` is straight-line only (short clear hops). `walk_path` takes manual waypoints.
+- **Stealth-aware routing is ON by default** for `walk_to_xyz` / `plan_path` (`stealth=true`,
+  `avoid_trespass=true`, `wait_if_exposed=true`; disable with `stealth=false`,
+  `avoid_trespass=false`/`allow_trespass=true`, `wait_if_exposed=false`):
+  - **Observers**: living actors project horizontal vision cones - active **enforcers** (who
+    see through your current disguise) 18 m / 120 deg, guards/security 16 m / 110 deg,
+    civilians 9 m / 90 deg. A* multiplies node cost by `1 + risk` (weights 12 / 6 / 2.5, plus a
+    1.5 m proximity bubble), so routes detour around cones. `plan_path` returns a `stealth`
+    report: `risk_level` (none/low/medium/high), `exposed_waypoints`, `exposure_score`,
+    `max_node_risk`, `top_observer`, `known_restricted_nodes`, `blocked_by_trespass`,
+    `warnings`.
+  - **Enforcers**: `get_situation.nearby.living_enforcers_within_radius` / `nearest_enforcer`
+    and each actor's `is_enforcer` / `sees_through_disguise` tell you who can see through the
+    current outfit (`get_actors` also has `is_potential_enforcer` / `is_dynamic_enforcer`).
+    Avoid them, wait for them to pass, or take them out before relying on the disguise.
+  - **Trespass areas are learned per outfit** from the live `trespassing` flag (every
+    `get_situation` and every ~0.8 s while walking); `get_situation.trespass_memory` shows
+    `known_legal_nodes` / `known_restricted_nodes`. Planning refuses to enter nodes learned as
+    restricted for the current outfit; if that leaves no route it fails with
+    `blocked_by_trespass` telling you to change disguise or pass `allow_trespass=true`. If a
+    walk crosses into a not-yet-known restricted area it stops immediately with a
+    `Trespassing detected` error and marks nearby nodes restricted. Unknown areas are still
+    explored live - watch `alerts.trespassing`.
+  - **Dynamic**: while walking the route is replanned every ~0.8 s as actors move (with
+    hysteresis), and if the next stretch is watched while your current spot is safe it pauses
+    up to 5 s (`stealth.waited_for_clear_ms`, `wait_events`, `replans` in the result). If no
+    fully safe route exists the least-exposed route is used and the report says so.
+  - Best-effort geometric model, **not a guarantee of never being spotted**: no wall/cover
+    raycasts, no crouch/noise/lighting modelling, patrols move. Use screenshots +
+    `get_situation.alerts` + the reports together.
+- `plan_path {x, y, z, stealth?, avoid_trespass?, allow_trespass?}` previews the route and its
+  stealth report; `nav_grid_info` shows grid status. If the grid is still being located after a
+  load, retry shortly.
+- `walk_to` is straight-line only (short clear hops, no stealth routing). `walk_path` takes
+  manual waypoints.
 - Stuck or timed out while walking? Do NOT keep retrying the same target:
   1. `cancel_action`, `screenshot`, `get_player`.
   2. If a closed door/gate blocks you, face it and follow the on-screen prompt: `E` open/close,
@@ -118,9 +149,15 @@ these rules in the MCP `initialize` instructions and exposes the full text via `
   the same outfit (a strong hint the disguise is legal here). `list_outfits` lists outfits
   with AI category and access hints: Security/Bodyguard/Cop -> restricted/security zones;
   Crew/Waiter/Mechanic/Chef -> service areas; Suit/guest -> public areas.
+- **Enforcers see through disguises**: `get_situation.nearby.living_enforcers_within_radius` /
+  `nearest_enforcer`, `get_actors` (`is_enforcer` / `sees_through_disguise`) and
+  `get_area_intel.enforcers_within_radius` list actors who recognize you in your current
+  outfit. Stay out of their sight, let them pass, route around their vision cone, or take
+  them out if isolated. Stealth routing weights enforcers highest.
 - If you are trespassing: leave the zone, or change into an outfit appropriate for it
   (matching what people/guards wear there). Do not linger, run or hide behind guards in
-  restricted areas.
+  restricted areas. Restricted areas are learned per outfit as you `get_situation`/walk (see
+  `trespass_memory`); default `avoid_trespass=true` makes future routes avoid them.
 - If a guard catches you trespassing, the game pauses with an "Escorted Out" popup: press
   `Enter`, comply and walk away. Do not fight or shoot.
 - Getting a disguise the normal way: knock an NPC out and take their outfit.
