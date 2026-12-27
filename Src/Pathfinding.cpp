@@ -721,6 +721,10 @@ namespace Pathfinding {
         return s_Grid != nullptr && GetNodeCount(s_Grid) > 0;
     }
 
+    uint64_t GridIdentity() {
+        return reinterpret_cast<uint64_t>(GetGrid());
+    }
+
     nlohmann::json GridSummary() {
         const SReasoningGrid* s_Grid = GetGrid();
         auto s_Ptr = [](const void* p_P) -> std::string {

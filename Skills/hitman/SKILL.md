@@ -247,6 +247,37 @@ these rules in the MCP `initialize` instructions and exposes the full text via `
   `in_progress` / `completed` / `failed`). When `all_completed` is true, reach the exit (if the
   mission does not end automatically).
 
+## Mission status, run report and Silent Assassin heuristic (v0.11)
+
+- **`get_mission_status`** (sync, no args): `targets` (contract targets: `status` = `alive` /
+  `unconscious` / `dead`, with `alive`/`unconscious`/`dead` flags; the "was a target" flag is
+  remembered after death) + `targets_summary` (`total`, `alive`, `unconscious`, `dead`,
+  `all_down`); `objectives` (live list); `alerts` (same as `get_situation.alerts`, incl. exact
+  `hud_status`); `rating`; `run`.
+- **`rating`** (Silent Assassin heuristic): `rating` = `clean_so_far` / `at_risk` /
+  `silent_assassin_likely` (all objectives done, no violations observed) /
+  `silent_assassin_lost`; `violations` = `non_target_killed`, `body_found`,
+  `alarms_or_combat`, `spotted_or_compromised`; `warnings` = `noise_or_crime_noticed`. It comes
+  from the mod's per-mission ledger (actor alive -> dead/pacified transitions, alert flags, HUD
+  status states seen), updated on every `get_situation` / `get_area_intel` /
+  `get_mission_status` call and reset when the mission scene (re)loads. The game's own rating /
+  SA readout is not read on this build - finish the mission and look at the results screen for
+  the official rating.
+- **`run`** (end-of-mission summary): `elapsed_ms`, `observations`, `objectives`, `targets`,
+  `non_target_kills` / `non_target_knockouts` (+ names), `targets_killed_names` /
+  `targets_pacified_names`, `bodies_found_seen`, `alerts_seen` (`trespassing`,
+  `trespassing_spotted`, `suspicious`, `compromised`, `searching`, `hunted`, `combat`),
+  `max_alert`, `hud_states_seen`, `rating`.
+- **`get_area_intel` v2**: also returns `trespass_risk` (`trespassing_now` live flag, `status`,
+  `hud_status`, `exact_available`, `source` = `exact_zones`/`learned`, `legal_nodes` /
+  `restricted_nodes` / `total_nodes`), `witnesses` (`radius`, `count`, `listed` nearest 8
+  living actors with `is_guard`/`is_enforcer`/`same_outfit_as_player`, plus whether YOU are in
+  a vision cone: `you_are_in_vision_cone`, `in_guard_cone`, `in_enforcer_cone`,
+  `top_observer`, `nearest_observer_distance`, `exposure_risk`) and `suspicion` (`status`,
+  `hitman_in_vision`, `npc_question`, `npc_exclamation`, `disguise_suspicious`,
+  `disguise_compromised` - live flags; per-actor suspicion is not exposed by the SDK). Extra
+  arg: `witness_radius` (default 10 m).
+
 ## Holding items, illegal items and holstering
 
 - `get_situation` / `get_player_inventory` report `held_item` (item currently in hand: title,

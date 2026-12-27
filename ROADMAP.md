@@ -1,6 +1,6 @@
 # HitmanMCP Roadmap
 
-Working notes for what to add or improve next. Current release: **v0.10.1** (61 tools) - finishes the v0.8 + v0.9 + v0.10 scope below.
+Working notes for what to add or improve next. Current release: **v0.11.0** (62 tools) - mission-aware stealth (targets, Silent Assassin heuristic, run report, richer area intel) on top of the stable v0.8-v0.10.1 scope.
 
 Focus for the next versions is **reliability and awareness**, not adding more raw tools.
 
@@ -50,12 +50,20 @@ Finishes the remaining v0.9 / v0.10 items (61 tools, same tool list):
 - **Exact HUD alert/status text** - `get_situation.alerts.hud_status` reads the game's live HUD status-line state (`ZAIStateToHUDMessageConverter`, background scan, state int 1-22 -> `EGAME_TEXT_SL_*` key + text: Clear, Spotted, Searching, Hunting, Hostile Area, Body Found, ...). Hints use it for HUNTED/SEARCHING/COMPROMISED/HOSTILE AREA wording. Caveat: the TRESPASSING banner is a separate HUD element; the status line can read `Clear` while `alerts.trespassing` is true, so trespassing still comes from the live flag / exact zones.
 - **HUD-exact prompt focus** - still a heuristic: the prompt reader (action manager + items + actors) is not the exact on-screen focus; the HUD prompt display controller's arrays are not the live source (data is pushed straight to Scaleform), and VAULT/CLIMB-like movement prompts are not in the list. Confirm with a screenshot when a key does nothing.
 
-## v0.11 - "Mission-aware stealth"
+## v0.11 - "Mission-aware stealth" (shipped in 0.11.0)
 
-- **`get_mission_status`** - live objectives, target alive/pacified/dead, bodies found, alarms, rating status (depends on the HUD-state RE above).
-- **Richer `get_area_intel`** - live trespass risk, nearby witnesses, who is currently suspicious of you.
-- **Run report** - end-of-mission summary: objectives, time, alerts, kills/non-target kills.
+Shipped in 0.11.0 (62 tools):
+- **`get_mission_status`** - sync mission snapshot: `targets` (contract targets: `alive` / `unconscious` / `dead`; "was a target" is sticky because the game clears the target flag on death) + `targets_summary` (`total`, `alive`, `unconscious`, `dead`, `all_down`), live `objectives`, `alerts` (incl. exact `hud_status`), `rating` and `run`.
+- **Silent Assassin heuristic** - `rating` = `clean_so_far` / `at_risk` / `silent_assassin_likely` / `silent_assassin_lost` with `violations` (`non_target_killed`, `body_found`, `alarms_or_combat`, `spotted_or_compromised`) and `warnings` (`noise_or_crime_noticed`). Built from a lightweight per-mission ledger (actor alive -> dead/pacified transitions, alert flags, exact HUD states seen), fed by every `get_situation` / `get_area_intel` / `get_mission_status` call and reset when the mission scene (re)loads. The game's own rating / SA violation readout is still not read - the rating is a heuristic.
+- **Run report** - `run` in `get_mission_status`: `elapsed_ms`, `observations`, objectives, targets, `non_target_kills` / `non_target_knockouts` (+ names), `targets_killed_names` / `targets_pacified_names`, `bodies_found_seen`, `alerts_seen` (trespassing / spotted / suspicious / compromised / searching / hunted / combat), `max_alert`, `hud_states_seen`, `rating`.
+- **Richer `get_area_intel`** - `trespass_risk` (live `trespassing_now`, exact/learned source + node counts, status, `hud_status`), `witnesses` (`witness_radius`, nearest living actors, `you_are_in_vision_cone`, `in_guard_cone`, `in_enforcer_cone`, `top_observer`, `exposure_risk`) and `suspicion` (live flags: `hitman_in_vision`, `npc_question`, `npc_exclamation`, `disguise_suspicious`, `disguise_compromised`; per-actor suspicion is not exposed by the SDK, so "who" is approximated by the witness/enforcer list + exposure).
+- **Not done** - the optional **agent journal** (MCP resource) and the real game-side rating / SA violation readout (still heuristic).
+
+## Next up (v0.12 candidates)
+
+- **Real rating / SA violation RE** - locate the game's rating / violation tracking in memory so `get_mission_status.rating` is exact instead of heuristic.
 - **Agent journal** (optional MCP resource) - remember discovered items, disguises, routes and landmarks across a session.
+- **Prompt focus RE** - exact HUD prompt text (still heuristic; see v0.10.1 notes).
 
 ## Quality / release work (can run alongside)
 
@@ -74,6 +82,6 @@ Finishes the remaining v0.9 / v0.10 items (61 tools, same tool list):
 
 ## Recommended order
 
-1. ~~v0.8~~ (shipped), ~~v0.9 stealth~~ (shipped), ~~v0.10 interaction layer~~ (shipped), ~~v0.10.1 stable ground~~ (shipped).
+1. ~~v0.8~~ (shipped), ~~v0.9 stealth~~ (shipped), ~~v0.10 interaction layer~~ (shipped), ~~v0.10.1 stable ground~~ (shipped), ~~v0.11 mission-aware stealth~~ (shipped).
 2. Next: quality work that is cheap and visible - in-repo test scenarios, online guard, diagnostics.
-3. Then **v0.11** mission-aware stealth (needs the mission rating / SA violation RE).
+3. Then the v0.12 candidates: real rating/SA violation RE, agent journal, prompt focus RE.

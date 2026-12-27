@@ -66,6 +66,10 @@ namespace Pathfinding {
     // True when the active scene's reasoning grid is loaded and usable.
     bool IsAvailable();
 
+    // Identity (address) of the currently resolved reasoning grid; changes when the scene
+    // is reloaded/restarted. 0 when no grid is available. Used to detect mission restarts.
+    uint64_t GridIdentity();
+
     // Debug/introspection summary: node count, valid nodes, grid spacing, bounds, layers.
     nlohmann::json GridSummary();
 

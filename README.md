@@ -2,7 +2,7 @@
 
 An in-game **MCP (Model Context Protocol) server** for [HITMAN 3](https://store.steampowered.com/app/1659040/) (World of Assassination, game build 3.300.1.0), built as a plugin for [ZHMModSDK](https://github.com/OrfeasZ/ZHMModSDK) 4.2.1.
 
-It lets an AI agent observe and play the local single-player game: input injection, screenshots, stealth-aware nav-grid pathfinding (guards/enforcer vision cones occluded by line-of-sight raycasts, exact disguise-zone trespass areas, doors opened on the way), aiming/shooting, ammo/reload, item equipping, picking up items, taking disguises, dragging and hiding bodies (with auto-recovery), crouching/running, a prompt reader, subduing NPCs, live alerts + the exact HUD status line, live objectives, mission intel and more (61 tools) - plus built-in agent rules/playbook so it doesn't do dumb stuff.
+It lets an AI agent observe and play the local single-player game: input injection, screenshots, stealth-aware nav-grid pathfinding (guards/enforcer vision cones occluded by line-of-sight raycasts, exact disguise-zone trespass areas, doors opened on the way), aiming/shooting, ammo/reload, item equipping, picking up items, taking disguises, dragging and hiding bodies (with auto-recovery), crouching/running, a prompt reader, subduing NPCs, live alerts + the exact HUD status line, live objectives, mission status with targets and a Silent Assassin rating heuristic + run report, richer area intel (trespass risk, witnesses, exposure), mission intel and more (62 tools) - plus built-in agent rules/playbook so it doesn't do dumb stuff.
 
 > **Offline / single-player only.** The server binds to `127.0.0.1`. Do not use it to cheat on official online servers.
 
@@ -66,7 +66,7 @@ node Tools/mcp_client.mjs list
 node Tools/mcp_client.mjs call get_state
 ```
 
-Health check: `GET http://127.0.0.1:8765/health` → `{"status":"ok","version":"0.10.1",...}`
+Health check: `GET http://127.0.0.1:8765/health` → `{"status":"ok","version":"0.11.0",...}`
 
 ---
 
@@ -189,7 +189,7 @@ The server ships rules so an AI agent plays sensibly instead of brute-forcing:
 - Full playbook: tool **`get_agent_guide`** (movement, stuck recovery, doors/popups, trespassing/outfits, witness checks, Silent Assassin do's and don'ts, focus safety).
 - Agent Skill: copy [Skills/hitman/SKILL.md](Skills/hitman/SKILL.md) into your agent's skills folder (e.g. `.claude/skills/hitman/` or `~/.config/opencode/skills/hitman/`), or simply ask: "fetch the hitman skill from the HitmanMCP repo and use it".
 
-## What the AI can do (61 tools)
+## What the AI can do (62 tools)
 
 | Group | Tools |
 | --- | --- |
@@ -198,13 +198,15 @@ The server ships rules so an AI agent plays sensibly instead of brute-forcing:
 | Automation | `walk_to_xyz` (pathfinding, no teleport; stealth, doors, crouch, run), `plan_path`, `nav_grid_info`, `walk_to`, `walk_path`, `aim_at`, `shoot`, `equip_item`, `run_sequence`, `get_action_status`, `cancel_action` |
 | Interaction | `get_interaction_prompt` (prompt reader: what is in reach + suggested key), `pick_up_item` (walk + aim + `F` + verify), `take_disguise` (walk + `T` + verify outfit), `hide_body` (walk + `B` drag + walk to container + hold `G` dump + verify) |
 | Reflection | `list_entities`, `get_entity`, `set_entity_property`, `signal_entity_pin`, `list_types` |
-| Gameplay | `get_situation`, `list_outfits`, `set_disguise`, `find_subdue_targets`, `get_area_intel`, `kill_actor`, `subdue_actor`, `revive_actor`, `list_items`, `list_actions`, `get_player_inventory` (held item, illegal flag, ammo), `reload`, `holster_item` |
+| Gameplay | `get_situation`, `get_mission_status`, `list_outfits`, `set_disguise`, `find_subdue_targets`, `get_area_intel`, `kill_actor`, `subdue_actor`, `revive_actor`, `list_items`, `list_actions`, `get_player_inventory` (held item, illegal flag, ammo), `reload`, `holster_item` |
 | Mission | `get_contract_info`, `list_entrances`, `list_stashpoints` |
 
 Quick tips for the agent:
 
 - Call `get_agent_guide` at the start of a session.
 - Call `get_state` first; once in a mission, `get_situation` gives one compact snapshot of scene/player, held item + ammo, live **alerts** (clear/trespassing/suspicious/compromised/searching/hunted, plus `alerts.hud_status` = the game's exact HUD status line: `state`, `text`, `text_key`, e.g. Clear / Searching / Hunting / Hostile Area), live **objectives** (in_progress/completed/failed), `trespass_memory`, `prompts.primary`, nearby actors/items and hints. Use `screenshot` / `get_camera` / `get_actors` when you need the scene itself. The HUD status line stays `Clear` while only the separate TRESPASSING banner is shown, so trust `alerts.trespassing` for that.
+- **Mission status & Silent Assassin heuristic**: `get_mission_status` gives contract targets (`alive`/`unconscious`/`dead`, `targets_summary`, `all_down`), live objectives, alerts, a `rating` block (`clean_so_far` / `at_risk` / `silent_assassin_likely` / `silent_assassin_lost` with `violations` like `non_target_killed`, `body_found`, `alarms_or_combat`, `spotted_or_compromised`) and the `run` report (non-target kills/knockouts with names, alerts seen, HUD states seen, elapsed time). The mod keeps a small per-mission ledger from observed actor/alert transitions; it resets when the mission (re)loads. The game's own rating readout is not read on this build — the rating is a heuristic.
+- **Area intel v2**: `get_area_intel` also returns `trespass_risk` (live `trespassing_now`, exact-zone or learned source + node counts, status, `hud_status`), `witnesses` (nearest living actors within `witness_radius`, and whether you are currently inside a guard/enforcer vision cone: `in_guard_cone`, `in_enforcer_cone`, `top_observer`), and `suspicion` (live flags: `hitman_in_vision`, `npc_question`, `npc_exclamation`, `disguise_suspicious`, `disguise_compromised`).
 - Prefer `walk_to_xyz` over teleporting; it plans over the game's nav grid and works across floors/stairs. It is **stealth-aware by default** (`stealth=true`, `avoid_trespass=true`, `wait_if_exposed=true`): A* weights nav nodes inside living actors' vision cones (active enforcers highest, then guards, then civilians), avoids nav nodes restricted for your current outfit (exact disguise-zone rule evaluation when available, else learned), re-plans as actors move, and pauses briefly when the next stretch is watched. `plan_path` previews the route with a `stealth` report (`risk_level`, `exposed_waypoints`, `exposure_score`, `top_observer`, `known_restricted_nodes`, `trespass_source`, `blocked_by_trespass`). If no legal route exists, change disguise or pass `allow_trespass=true`; `stealth=false` gives the old shortest-distance route. Targets that are not on the walkable floor (items on counters/tables/planks) snap to the nearest reachable nav node on your side (`snapped_to_node: true`, then press F to pick up); stuck walks back up + sidestep and re-plan automatically.
 - **Enforcers see through disguises**: `get_situation.nearby.living_enforcers_within_radius` / `nearest_enforcer`, `get_actors` (`is_enforcer` / `sees_through_disguise`) and `get_area_intel.enforcers_within_radius` tell you who recognizes you in the current outfit. Avoid them, wait them out, or take them out.
 - **Exact trespass zones**: nav nodes are labelled for your current outfit with the game's own `ZTrespassingRuleEntity` / disguise-zone rule evaluation (`get_situation.trespass_memory`: `source: "exact_zones"`, `exact_legal_nodes` / `exact_restricted_nodes`, rebuilt when you change outfit; `plan_path`/`walk_to_xyz` report `stealth.trespass_source` / `trespass_exact`). Planning avoids restricted nodes and refuses targets inside them (`blocked_by_trespass`); if the exact query is unavailable it falls back to nodes learned from the live `trespassing` flag. Targets inside a restricted zone need a suitable disguise or `allow_trespass=true`.

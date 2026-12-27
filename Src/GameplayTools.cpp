@@ -38,12 +38,14 @@
 #include <algorithm>
 #include <atomic>
 #include <unordered_map>
+#include <unordered_set>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <limits>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -656,6 +658,170 @@ namespace {
         return s_List;
     }
 
+    // ---------------------------------------------------------------------
+    // Mission run ledger (get_mission_status / get_area_intel / run report)
+    // ---------------------------------------------------------------------
+    const char* SituationStatus(const ZAIGameState& p_State);
+
+    int AlertLevelFromStatus(const std::string& p_Status) {
+        if (p_Status == "trespassing") return 1;
+        if (p_Status == "suspicious" || p_Status == "trespassing_spotted" || p_Status == "compromised") return 2;
+        if (p_Status == "searching") return 3;
+        if (p_Status == "hunted") return 4;
+        return 0;
+    }
+
+    const char* AlertLevelName(const int p_Level) {
+        switch (p_Level) {
+            case 1: return "trespassing";
+            case 2: return "suspicious_or_compromised";
+            case 3: return "searching";
+            case 4: return "hunted_or_combat";
+            default: return "clear";
+        }
+    }
+
+    // Observed during this mission run (resets when the scene is (re)loaded). It is a
+    // lightweight observation ledger: actor alive -> dead/pacified transitions and alert
+    // flags seen while any situation/area/mission tool was called. Used for the run report
+    // and the Silent Assassin heuristic; the game's own rating readout is not read.
+    struct MissionLedger {
+        bool m_Active = false;
+        uint64_t m_StartedAt = 0;
+        std::string m_Resource;
+        uint64_t m_SceneRef = 0; // ISceneEntity pointer: changes when the scene is reloaded
+        uint64_t m_GridId = 0;   // reasoning-grid address: changes when the scene is reloaded
+        std::unordered_map<std::string, int> m_ActorStatus;          // 0 alive, 1 pacified, 2 dead
+        std::unordered_map<std::string, bool> m_ActorIsTarget;       // sticky: ever seen as a contract target (the flag clears on death)
+        std::unordered_map<std::string, std::string> m_Names;        // actor id -> last known name
+        std::unordered_set<std::string> m_NonTargetDead;
+        std::unordered_set<std::string> m_NonTargetPacified;
+        std::unordered_set<std::string> m_TargetDead;
+        std::unordered_set<std::string> m_TargetPacified;
+        bool m_TrespassingSeen = false;
+        bool m_TrespassingSpottedSeen = false;
+        bool m_SuspiciousSeen = false;
+        bool m_CompromisedSeen = false;
+        bool m_SearchingSeen = false;
+        bool m_HuntedSeen = false;
+        bool m_CombatSeen = false;
+        bool m_BodyFoundSeen = false;
+        int m_MaxAlertLevel = 0;
+        std::map<int, std::string> m_HudStates;
+        uint64_t m_Observations = 0;
+    };
+    MissionLedger g_Mission;
+
+    void ResetMissionLedger() {
+        g_Mission = MissionLedger{};
+    }
+
+    std::string CurrentSceneResourceString() {
+        if (Globals::Hitman5Module && Globals::Hitman5Module->m_pEntitySceneContext) {
+            return ToStd(Globals::Hitman5Module->m_pEntitySceneContext->m_SceneInitParameters.m_SceneResource);
+        }
+        return {};
+    }
+
+    bool ObserveMissionRun(const std::vector<NearbyActor>& p_Actors, const bool p_AllowRestart = true) {
+        IModSDK* s_Sdk = SDK();
+        const TEntityRef<ZHitman5> s_Local = s_Sdk ? s_Sdk->GetLocalPlayer() : TEntityRef<ZHitman5>{};
+        const bool s_Playing = s_Local && s_Local.m_pInterfaceRef && Globals::Hitman5Module && Globals::Hitman5Module->m_pEntitySceneContext &&
+            Globals::Hitman5Module->m_pEntitySceneContext->m_LoadingStage == ESceneLoadingStage::eLoading_ScenePlaying;
+        if (!s_Playing) {
+            g_Mission.m_Active = false;
+            return false;
+        }
+        const std::string s_Resource = CurrentSceneResourceString();
+        const uint64_t s_SceneRef = reinterpret_cast<uint64_t>(Globals::Hitman5Module->m_pEntitySceneContext->m_pScene.m_pInterfaceRef);
+        const uint64_t s_GridId = Pathfinding::GridIdentity();
+        // A different scene object or reasoning grid with the same scene resource means the
+        // mission was restarted / reloaded since the last observation -> start a fresh ledger.
+        const bool s_Reloaded = g_Mission.m_Active && g_Mission.m_Resource == s_Resource &&
+            ((s_SceneRef != 0 && g_Mission.m_SceneRef != 0 && s_SceneRef != g_Mission.m_SceneRef) ||
+             (s_GridId != 0 && g_Mission.m_GridId != 0 && s_GridId != g_Mission.m_GridId));
+        if (!g_Mission.m_Active || g_Mission.m_Resource != s_Resource || s_Reloaded) {
+            ResetMissionLedger();
+            g_Mission.m_Active = true;
+            g_Mission.m_Resource = s_Resource;
+            g_Mission.m_StartedAt = GetTickCount64();
+        }
+        if (s_SceneRef != 0) {
+            g_Mission.m_SceneRef = s_SceneRef;
+        }
+        if (s_GridId != 0) {
+            g_Mission.m_GridId = s_GridId;
+        }
+        ++g_Mission.m_Observations;
+        for (const NearbyActor& s_A : p_Actors) {
+            const std::string s_Id = std::to_string(GetActorEntityId(s_A.m_Actor));
+            const int s_Status = !s_A.m_Alive ? 2 : (s_A.m_Actor->IsPacified() ? 1 : 0);
+            g_Mission.m_Names[s_Id] = s_A.m_Name;
+            // m_bContractTarget is cleared when the target dies, so remember it once seen.
+            const bool s_IsTarget = s_A.m_IsTarget || g_Mission.m_ActorIsTarget[s_Id];
+            if (s_A.m_IsTarget) {
+                g_Mission.m_ActorIsTarget[s_Id] = true;
+            }
+            const auto s_It = g_Mission.m_ActorStatus.find(s_Id);
+            if (s_It == g_Mission.m_ActorStatus.end()) {
+                g_Mission.m_ActorStatus.emplace(s_Id, s_Status); // baseline: no transition counted yet
+                continue;
+            }
+            const int s_Prev = s_It->second;
+            if (s_Prev == 2 && s_Status == 0 && p_AllowRestart) {
+                // An actor we saw dead is alive again -> the mission was restarted/reloaded
+                // (the scene identity may be reused). Start a fresh ledger and re-baseline.
+                ResetMissionLedger();
+                g_Mission.m_Active = true;
+                g_Mission.m_Resource = s_Resource;
+                g_Mission.m_StartedAt = GetTickCount64();
+                return ObserveMissionRun(p_Actors, false);
+            }
+            s_It->second = s_Status;
+            if (s_Prev == 0 && s_Status != 0) {
+                if (s_IsTarget) {
+                    (s_Status == 1 ? g_Mission.m_TargetPacified : g_Mission.m_TargetDead).insert(s_Id);
+                }
+                else {
+                    (s_Status == 1 ? g_Mission.m_NonTargetPacified : g_Mission.m_NonTargetDead).insert(s_Id);
+                }
+            }
+        }
+        if (Globals::GameStatsManager) {
+            const ZAIGameState& s_State = Globals::GameStatsManager->m_gameState;
+            const std::string s_Status = SituationStatus(s_State);
+            if (s_State.m_bTrespassing) g_Mission.m_TrespassingSeen = true;
+            if (s_State.m_bHitmanTrespassingSpotted) g_Mission.m_TrespassingSpottedSeen = true;
+            if (s_Status == "suspicious") g_Mission.m_SuspiciousSeen = true;
+            if (s_Status == "compromised") g_Mission.m_CompromisedSeen = true;
+            if (s_Status == "searching") g_Mission.m_SearchingSeen = true;
+            if (s_Status == "hunted") g_Mission.m_HuntedSeen = true;
+            if (s_State.m_actorCounts.m_nEnemiesInCombat > 0) g_Mission.m_CombatSeen = true;
+            if (s_State.m_bBodyFound || s_State.m_bBodyFoundPacify || s_State.m_bBodyFoundMurder || s_State.m_bDeadBodySeen || s_State.m_bDeadBodySeenMurder) {
+                g_Mission.m_BodyFoundSeen = true;
+            }
+            const int s_Level = AlertLevelFromStatus(s_Status);
+            if (s_Level > g_Mission.m_MaxAlertLevel) {
+                g_Mission.m_MaxAlertLevel = s_Level;
+            }
+        }
+        const NativeState::HudStatusInfo s_Hud = NativeState::GetHudStatus();
+        if (s_Hud.m_Available) {
+            g_Mission.m_HudStates[s_Hud.m_State] = s_Hud.m_Text;
+        }
+        return true;
+    }
+
+    nlohmann::json NameListJson(const std::unordered_set<std::string>& p_Ids) {
+        nlohmann::json s_List = nlohmann::json::array();
+        for (const std::string& s_Id : p_Ids) {
+            const auto s_It = g_Mission.m_Names.find(s_Id);
+            s_List.push_back(s_It != g_Mission.m_Names.end() ? s_It->second : s_Id);
+        }
+        std::sort(s_List.begin(), s_List.end());
+        return s_List;
+    }
+
     // Living actors (excluding p_TargetIndex) within p_Radius of the target, nearest first.
     nlohmann::json WitnessesJson(const std::vector<NearbyActor>& p_Actors, const size_t p_TargetIndex, const double p_Radius, double& p_NearestOther, double& p_NearestGuard) {
         struct Entry {
@@ -775,11 +941,13 @@ namespace {
 
     nlohmann::json ToolGetAreaIntel(const nlohmann::json& p_Args) {
         const double s_Radius = ToolArgs::Number(p_Args, "radius", false, 15.0);
+        const double s_WitnessRadius = ToolArgs::Number(p_Args, "witness_radius", false, 10.0);
         const std::optional<SVector3> s_PlayerPos = TryGetPlayerPosition();
         if (!s_PlayerPos.has_value()) {
             throw ToolArgs::Error("No local player is available right now.");
         }
         const std::vector<NearbyActor> s_Actors = CollectActiveActors(s_PlayerPos);
+        ObserveMissionRun(s_Actors);
 
         std::string s_PlayerOutfitTitle;
         std::string s_PlayerOutfitName;
@@ -859,6 +1027,94 @@ namespace {
         if (s_EnforcerCount > 0) {
             s_Hint = "WARNING: " + std::to_string(s_EnforcerCount) + " active enforcer(s) within range can see through your current disguise (listed with is_enforcer/sees_through_disguise=true). Keep out of their sight, wait for them to pass, or take them out before relying on this outfit. " + s_Hint;
         }
+
+        // v0.11: live trespass risk (exact zones + live flag), witnesses, exposure and suspicion.
+        const std::string s_OutfitKey = GameplayTools::GetPlayerOutfitKey();
+        const bool s_TrespassingNow = GameplayTools::IsPlayerTrespassingNow();
+        const Pathfinding::TrespassSummary s_Trespass = Pathfinding::GetTrespassSummary(s_OutfitKey);
+        nlohmann::json s_TrespassRisk = {
+            { "trespassing_now", s_TrespassingNow },
+            { "outfit_key", s_OutfitKey },
+            { "exact_available", s_Trespass.m_ExactAvailable },
+            { "source", s_Trespass.m_ExactUsed ? "exact_zones" : "learned" },
+            { "legal_nodes", s_Trespass.m_KnownLegalNodes },
+            { "restricted_nodes", s_Trespass.m_KnownRestrictedNodes },
+            { "total_nodes", s_Trespass.m_TotalNodes },
+            { "note", "trespassing_now is the live game flag at the player position; node counts are for your current outfit (exact zone evaluation when source=exact_zones)." }
+        };
+        if (Globals::GameStatsManager) {
+            const ZAIGameState& s_State = Globals::GameStatsManager->m_gameState;
+            s_TrespassRisk["status"] = SituationStatus(s_State);
+            s_TrespassRisk["trespassing_spotted"] = static_cast<bool>(s_State.m_bHitmanTrespassingSpotted);
+        }
+        s_TrespassRisk["hud_status"] = NativeState::GetHudStatusJson();
+
+        // Witnesses: living actors within witness_radius, nearest first (up to 8).
+        struct WitnessEntry { double m_Distance; const NearbyActor* m_Actor; };
+        std::vector<WitnessEntry> s_WitnessesAll;
+        for (const NearbyActor& s_Actor : s_Actors) {
+            if (!s_Actor.m_Alive || s_Actor.m_PlayerDistance > s_WitnessRadius) {
+                continue;
+            }
+            s_WitnessesAll.push_back({ s_Actor.m_PlayerDistance, &s_Actor });
+        }
+        std::sort(s_WitnessesAll.begin(), s_WitnessesAll.end(), [](const WitnessEntry& p_A, const WitnessEntry& p_B) { return p_A.m_Distance < p_B.m_Distance; });
+        nlohmann::json s_WitnessList = nlohmann::json::array();
+        for (const WitnessEntry& s_Entry : s_WitnessesAll) {
+            if (static_cast<int>(s_WitnessList.size()) >= 8) {
+                break;
+            }
+            const NearbyActor& s_Actor = *s_Entry.m_Actor;
+            const std::string s_TitleLower = ToLower(s_Actor.m_OutfitTitle);
+            s_WitnessList.push_back({
+                { "id", std::to_string(GetActorEntityId(s_Actor.m_Actor)) },
+                { "name", s_Actor.m_Name },
+                { "distance", s_Actor.m_PlayerDistance },
+                { "outfit", s_Actor.m_OutfitTitle },
+                { "is_guard", s_Actor.m_IsGuard },
+                { "is_enforcer", s_Actor.m_IsEnforcer },
+                { "sees_through_disguise", s_Actor.m_IsEnforcer },
+                { "same_outfit_as_player", !s_TitleLower.empty() && s_TitleLower == s_PlayerTitleLower }
+            });
+        }
+        const Pathfinding::ExposureInfo s_Exposure = Pathfinding::EvaluateExposure(*s_PlayerPos, s_OutfitKey);
+        nlohmann::json s_Witnesses = {
+            { "radius", s_WitnessRadius },
+            { "count", static_cast<int>(s_WitnessesAll.size()) },
+            { "guards_nearby", s_GuardCount },
+            { "enforcers_nearby", s_EnforcerCount },
+            { "listed", std::move(s_WitnessList) },
+            { "you_are_in_vision_cone", s_Exposure.m_InAnyCone },
+            { "in_guard_cone", s_Exposure.m_InGuardCone },
+            { "in_enforcer_cone", s_Exposure.m_InEnforcerCone },
+            { "nearest_observer_distance", s_Exposure.m_NearestObserverDistance },
+            { "top_observer", s_Exposure.m_TopObserver },
+            { "exposure_risk", s_Exposure.m_Risk }
+        };
+        nlohmann::json s_Suspicion = {
+            { "status", "clear" },
+            { "hitman_in_vision", false },
+            { "npc_question", false },
+            { "npc_exclamation", false },
+            { "disguise_suspicious", false },
+            { "disguise_compromised", false },
+            { "note", "Per-actor suspicion is not exposed by the SDK; these are the live game flags plus the enforcer/exposure data above. Check get_situation.alerts / hud_status or a screenshot." }
+        };
+        if (Globals::GameStatsManager) {
+            const ZAIGameState& s_State = Globals::GameStatsManager->m_gameState;
+            s_Suspicion["status"] = SituationStatus(s_State);
+            s_Suspicion["hitman_in_vision"] = static_cast<bool>(s_State.m_bHitmanInVision);
+            s_Suspicion["npc_question"] = static_cast<bool>(s_State.m_bNPCHasQuestionMark);
+            s_Suspicion["npc_exclamation"] = static_cast<bool>(s_State.m_bNPCHasExclamationMark);
+            s_Suspicion["disguise_suspicious"] = static_cast<bool>(s_State.m_bDisguiseSuspicious);
+            s_Suspicion["disguise_compromised"] = static_cast<bool>(s_State.m_bDisguiseBroken || s_State.m_bDisguiseSuspicious || s_State.m_bDisguiseDirty || s_State.m_bDisguiseBeingInvestigated);
+        }
+        if (s_TrespassingNow) {
+            s_Hint = "TRESPASSING: your current outfit is not allowed here (live game flag). Leave the zone or change into a matching outfit. " + s_Hint;
+        }
+        if (s_Exposure.m_InEnforcerCone) {
+            s_Hint = "EXPOSED to an enforcer who can see through your disguise (top observer: " + s_Exposure.m_TopObserver + "). Break line of sight or wait. " + s_Hint;
+        }
         return {
             { "ok", true },
             { "radius", s_Radius },
@@ -870,6 +1126,9 @@ namespace {
             { "same_outfit_actors_within_radius", s_SameOutfitCount },
             { "guard_outfits_within_radius", s_GuardCount },
             { "enforcers_within_radius", s_EnforcerCount },
+            { "trespass_risk", std::move(s_TrespassRisk) },
+            { "witnesses", std::move(s_Witnesses) },
+            { "suspicion", std::move(s_Suspicion) },
             { "outfit_groups_within_radius", std::move(s_OutfitGroups) },
             { "actors_within_radius", std::move(s_Nearby) },
             { "hint", s_Hint }
@@ -1941,6 +2200,7 @@ namespace {
 
         if (s_IncludeActors) {
             const std::vector<NearbyActor> s_Actors = CollectActiveActors(s_PlayerPos);
+            ObserveMissionRun(s_Actors);
             struct ActorEntry { double m_Distance; size_t m_Index; };
             std::vector<ActorEntry> s_Near;
             for (size_t i = 0; i < s_Actors.size(); ++i) {
@@ -2132,6 +2392,261 @@ namespace {
         return s_Result;
     }
 
+    // ---------------------------------------------------------------------
+    // get_mission_status (v0.11): targets, objectives, alerts, run ledger + SA heuristic
+    // ---------------------------------------------------------------------
+    nlohmann::json BuildObjectivesJson() {
+        nlohmann::json s_List = nlohmann::json::array();
+        int s_Total = 0;
+        int s_Completed = 0;
+        int s_Failed = 0;
+        if (Globals::ContractsManager) {
+            const auto& s_Objectives = Globals::ContractsManager->m_contractContext.m_aObjectives;
+            for (size_t i = 0; i < s_Objectives.size() && i < 32; ++i) {
+                const void* s_Ptr = s_Objectives[i];
+                ++s_Total;
+                const int s_State = ReadObjectiveStateValue(s_Ptr);
+                if (s_State == 1) {
+                    ++s_Completed;
+                }
+                else if (s_State == 2) {
+                    ++s_Failed;
+                }
+                int s_CategoryValue = -1;
+                if (s_Ptr && IsReadableMemoryRange(s_Ptr, 0x130)) {
+                    const auto* s_Bytes = static_cast<const uint8_t*>(s_Ptr);
+                    std::memcpy(&s_CategoryValue, s_Bytes + 240, sizeof(s_CategoryValue));
+                }
+                const char* s_StateName = s_State == 1 ? "completed" : (s_State == 2 ? "failed" : (s_State == 0 ? "in_progress" : "unknown"));
+                const char* s_CategoryName = s_CategoryValue == 0 ? "primary" : (s_CategoryValue == 1 ? "secondary" : (s_CategoryValue == 2 ? "condition" : "unknown"));
+                nlohmann::json s_Obj = {
+                    { "index", static_cast<int>(i) },
+                    { "category", s_CategoryName },
+                    { "state", s_StateName },
+                    { "state_value", s_State },
+                    { "completed", s_State == 1 },
+                    { "failed", s_State == 2 }
+                };
+                const std::string s_Event = ReadZStringAt(s_Ptr, 304);
+                if (!s_Event.empty()) {
+                    s_Obj["event"] = s_Event;
+                }
+                s_List.push_back(std::move(s_Obj));
+            }
+        }
+        return {
+            { "total", s_Total },
+            { "completed", s_Completed },
+            { "failed", s_Failed },
+            { "all_completed", s_Total > 0 && s_Completed == s_Total },
+            { "list", std::move(s_List) }
+        };
+    }
+
+    nlohmann::json RatingJson(const nlohmann::json& p_Objectives) {
+        auto s_SawHud = [](std::initializer_list<int> p_States) {
+            for (const int s_State : p_States) {
+                if (g_Mission.m_HudStates.count(s_State) != 0) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        nlohmann::json s_Violations = nlohmann::json::array();
+        nlohmann::json s_Warnings = nlohmann::json::array();
+        if (!g_Mission.m_NonTargetDead.empty()) {
+            s_Violations.push_back("non_target_killed");
+        }
+        if (g_Mission.m_BodyFoundSeen || s_SawHud({ 16 })) {
+            s_Violations.push_back("body_found");
+        }
+        if (g_Mission.m_SearchingSeen || g_Mission.m_HuntedSeen || g_Mission.m_CombatSeen || s_SawHud({ 7, 8, 9, 10, 11, 13 })) {
+            s_Violations.push_back("alarms_or_combat");
+        }
+        if (g_Mission.m_CompromisedSeen || g_Mission.m_TrespassingSpottedSeen || g_Mission.m_HuntedSeen || s_SawHud({ 1, 12 })) {
+            s_Violations.push_back("spotted_or_compromised");
+        }
+        if (s_SawHud({ 17, 18, 19, 20, 21 })) {
+            s_Warnings.push_back("noise_or_crime_noticed");
+        }
+        const bool s_AllDone = p_Objectives.value("all_completed", false);
+        std::string s_Rating;
+        if (!s_Violations.empty()) {
+            s_Rating = "silent_assassin_lost";
+        }
+        else if (!s_Warnings.empty()) {
+            s_Rating = "at_risk";
+        }
+        else if (s_AllDone) {
+            s_Rating = "silent_assassin_likely";
+        }
+        else {
+            s_Rating = "clean_so_far";
+        }
+        return {
+            { "rating", s_Rating },
+            { "silent_assassin_possible", s_Violations.empty() },
+            { "violations", s_Violations },
+            { "warnings", s_Warnings },
+            { "note", "Heuristic from the alerts/casualties observed by the mod during this mission (get_situation / get_area_intel / get_mission_status calls). The game's own rating / SA violation readout is not read on this build; finish the mission and read the results screen (or a screenshot) for the official rating." }
+        };
+    }
+
+    nlohmann::json RunReportJson(const nlohmann::json& p_Objectives, const int p_TargetsAlive, const int p_TargetsPacified, const int p_TargetsDead) {
+        nlohmann::json s_Hud = nlohmann::json::object();
+        for (const auto& [s_State, s_Text] : g_Mission.m_HudStates) {
+            s_Hud[std::to_string(s_State)] = s_Text;
+        }
+        const uint64_t s_Now = GetTickCount64();
+        const uint64_t s_Elapsed = g_Mission.m_Active && s_Now >= g_Mission.m_StartedAt ? s_Now - g_Mission.m_StartedAt : 0;
+        return {
+            { "elapsed_ms", s_Elapsed },
+            { "scene_resource", g_Mission.m_Resource },
+            { "observations", g_Mission.m_Observations },
+            { "objectives", {
+                { "total", p_Objectives.value("total", 0) },
+                { "completed", p_Objectives.value("completed", 0) },
+                { "failed", p_Objectives.value("failed", 0) },
+                { "all_completed", p_Objectives.value("all_completed", false) }
+            } },
+            { "targets", {
+                { "alive", p_TargetsAlive }, { "unconscious", p_TargetsPacified }, { "dead", p_TargetsDead },
+                { "down", p_TargetsPacified + p_TargetsDead }
+            } },
+            { "non_target_kills", static_cast<int>(g_Mission.m_NonTargetDead.size()) },
+            { "non_target_knockouts", static_cast<int>(g_Mission.m_NonTargetPacified.size()) },
+            { "non_target_killed_names", NameListJson(g_Mission.m_NonTargetDead) },
+            { "non_target_knocked_out_names", NameListJson(g_Mission.m_NonTargetPacified) },
+            { "targets_killed_names", NameListJson(g_Mission.m_TargetDead) },
+            { "targets_pacified_names", NameListJson(g_Mission.m_TargetPacified) },
+            { "bodies_found_seen", g_Mission.m_BodyFoundSeen },
+            { "alerts_seen", {
+                { "trespassing", g_Mission.m_TrespassingSeen },
+                { "trespassing_spotted", g_Mission.m_TrespassingSpottedSeen },
+                { "suspicious", g_Mission.m_SuspiciousSeen },
+                { "compromised", g_Mission.m_CompromisedSeen },
+                { "searching", g_Mission.m_SearchingSeen },
+                { "hunted", g_Mission.m_HuntedSeen },
+                { "combat", g_Mission.m_CombatSeen }
+            } },
+            { "max_alert", AlertLevelName(g_Mission.m_MaxAlertLevel) },
+            { "hud_states_seen", s_Hud },
+            { "rating", RatingJson(p_Objectives) }
+        };
+    }
+
+    nlohmann::json ToolGetMissionStatus(const nlohmann::json&) {
+        IModSDK* s_Sdk = SDK();
+        const TEntityRef<ZHitman5> s_Local = s_Sdk ? s_Sdk->GetLocalPlayer() : TEntityRef<ZHitman5>{};
+        if (!s_Local || !s_Local.m_pInterfaceRef) {
+            return {
+                { "ok", false },
+                { "error", "no_local_player" },
+                { "hint", "No local player is present right now (main menu, loading, or no mission). Call get_state and wait until player_present is true." }
+            };
+        }
+        const std::optional<SVector3> s_PlayerPos = TryGetPlayerPosition();
+        const std::vector<NearbyActor> s_Actors = CollectActiveActors(s_PlayerPos);
+        if (!ObserveMissionRun(s_Actors)) {
+            return { { "ok", false }, { "error", "not_playing" }, { "hint", "The gameplay scene is not playing right now." } };
+        }
+        nlohmann::json s_TargetList = nlohmann::json::array();
+        int s_Alive = 0;
+        int s_Pacified = 0;
+        int s_Dead = 0;
+        std::unordered_set<std::string> s_TargetsListed;
+        for (const NearbyActor& s_A : s_Actors) {
+            const std::string s_Id = std::to_string(GetActorEntityId(s_A.m_Actor));
+            const bool s_IsTarget = s_A.m_IsTarget || g_Mission.m_ActorIsTarget[s_Id];
+            if (!s_IsTarget) {
+                continue;
+            }
+            s_TargetsListed.insert(s_Id);
+            const bool s_DeadNow = !s_A.m_Alive;
+            const bool s_PacifiedNow = s_A.m_Alive && s_A.m_Actor->IsPacified();
+            if (s_DeadNow) {
+                ++s_Dead;
+            }
+            else if (s_PacifiedNow) {
+                ++s_Pacified;
+            }
+            else {
+                ++s_Alive;
+            }
+            s_TargetList.push_back({
+                { "id", s_Id },
+                { "name", s_A.m_Name },
+                { "status", s_DeadNow ? "dead" : (s_PacifiedNow ? "unconscious" : "alive") },
+                { "alive", s_A.m_Alive && !s_PacifiedNow },
+                { "unconscious", s_PacifiedNow },
+                { "dead", s_DeadNow },
+                { "outfit", s_A.m_OutfitTitle }
+            });
+        }
+        // Targets remembered in the ledger that are not in the active actor list right now.
+        for (const auto& [s_Id, s_WasTarget] : g_Mission.m_ActorIsTarget) {
+            if (!s_WasTarget || s_TargetsListed.count(s_Id) != 0) {
+                continue;
+            }
+            const auto s_StatusIt = g_Mission.m_ActorStatus.find(s_Id);
+            const int s_Status = s_StatusIt != g_Mission.m_ActorStatus.end() ? s_StatusIt->second : 0;
+            const bool s_DeadNow = s_Status == 2;
+            const bool s_PacifiedNow = s_Status == 1;
+            if (s_DeadNow) {
+                ++s_Dead;
+            }
+            else if (s_PacifiedNow) {
+                ++s_Pacified;
+            }
+            else {
+                ++s_Alive;
+            }
+            const auto s_NameIt = g_Mission.m_Names.find(s_Id);
+            s_TargetList.push_back({
+                { "id", s_Id },
+                { "name", s_NameIt != g_Mission.m_Names.end() ? s_NameIt->second : s_Id },
+                { "status", s_DeadNow ? "dead" : (s_PacifiedNow ? "unconscious" : "not_active") },
+                { "alive", !s_DeadNow && !s_PacifiedNow },
+                { "unconscious", s_PacifiedNow },
+                { "dead", s_DeadNow },
+                { "in_active_actor_list", false }
+            });
+        }
+        const int s_TargetTotal = s_Alive + s_Pacified + s_Dead;
+        const nlohmann::json s_Objectives = BuildObjectivesJson();
+        nlohmann::json s_Result = {
+            { "ok", true },
+            { "scene", { { "resource", CurrentSceneResourceString() } } },
+            { "targets", std::move(s_TargetList) },
+            { "targets_summary", {
+                { "total", s_TargetTotal }, { "alive", s_Alive }, { "unconscious", s_Pacified }, { "dead", s_Dead },
+                { "all_down", s_TargetTotal > 0 && s_Alive == 0 }
+            } },
+            { "objectives", s_Objectives }
+        };
+        if (Globals::GameStatsManager) {
+            s_Result["alerts"] = AiStateJson(Globals::GameStatsManager->m_gameState);
+            s_Result["alerts"]["hud_status"] = NativeState::GetHudStatusJson();
+        }
+        s_Result["run"] = RunReportJson(s_Objectives, s_Alive, s_Pacified, s_Dead);
+        s_Result["rating"] = s_Result["run"]["rating"];
+        nlohmann::json s_Hints = nlohmann::json::array();
+        if (s_Objectives.value("all_completed", false)) {
+            s_Hints.push_back("All contract objectives are completed - leave the mission area / reach an exit to finish, unless you still want to explore for a better rating.");
+        }
+        const std::string s_Rating = s_Result["rating"].value("rating", "");
+        if (s_Rating == "silent_assassin_lost") {
+            s_Hints.push_back("Silent Assassin looks lost for this run (see rating.violations). If the user asked for SA, consider restarting the mission; otherwise finish it.");
+        }
+        else if (s_Rating == "silent_assassin_likely") {
+            s_Hints.push_back("No violations observed and all objectives are done - Silent Assassin is likely if you exit now.");
+        }
+        if (!s_Hints.empty()) {
+            s_Result["hints"] = std::move(s_Hints);
+        }
+        return s_Result;
+    }
+
     using ToolFn = nlohmann::json(*)(const nlohmann::json&);
     struct ToolEntry {
         const char* m_Name;
@@ -2148,6 +2663,7 @@ namespace {
         { "list_items", &ToolListItems },
         { "list_actions", &ToolListActions },
         { "get_situation", &ToolGetSituation },
+        { "get_mission_status", &ToolGetMissionStatus },
         { "get_player_inventory", &ToolGetPlayerInventory },
         { "reload", &ToolReload },
         { "holster_item", &ToolHolsterItem }
@@ -2721,6 +3237,7 @@ namespace GameplayTools {
 
     void Shutdown() {
         g_SubduePending = false;
+        g_Mission = MissionLedger{};
     }
 
     bool TryCall(const std::string& p_Name, const nlohmann::json& p_Arguments, nlohmann::json& p_Result) {
@@ -2801,11 +3318,12 @@ namespace GameplayTools {
             },
             {
                 "name": "get_area_intel",
-                "description": "Area/disguise intel around the player: reports the player's current outfit with its AI category/type/flags, all living actors within 'radius' (default 15 m) with their outfits and distances, outfit groups (count + nearest distance), how many people wear the same outfit as the player (a strong signal the disguise is legal here), how many guards are around, and a hint. Use it to judge whether your current outfit lets you be in this area; also watch the HUD (TRESPASSING/COMPROMISED/HUNTED/COMBAT) in screenshots and change disguise with set_disguise (e.g. from_actor) when needed.",
+                "description": "Area/disguise intel + live trespass risk + witnesses around the player: reports the player's current outfit (AI category/type/flags), all living actors within 'radius' (default 15 m) with outfits/distances, outfit groups, same-outfit count (strong hint the outfit is legal here), guards/enforcers, and a hint. Also returns: trespass_risk {trespassing_now (live flag), status, hud_status, exact_available, source (exact_zones/learned for the current outfit), legal_nodes/restricted_nodes, total_nodes}; witnesses {radius, count, listed (nearest 8 living actors with is_guard/is_enforcer/same_outfit), you_are_in_vision_cone, in_guard_cone, in_enforcer_cone, top_observer, nearest_observer_distance, exposure_risk} - whether you stand in someone's vision cone right now; suspicion {status, hitman_in_vision, npc_question, npc_exclamation, disguise_suspicious, disguise_compromised} (live game flags; per-actor suspicion is not exposed by the SDK). Change disguise with set_disguise (e.g. from_actor) when trespassing or exposed to enforcers.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "radius": { "type": "number", "minimum": 1, "maximum": 60, "description": "Search radius around the player in metres. Default 15." }
+                        "radius": { "type": "number", "minimum": 1, "maximum": 60, "description": "Search radius around the player in metres. Default 15." },
+                        "witness_radius": { "type": "number", "minimum": 1, "maximum": 60, "description": "Radius for the witnesses list / count. Default 10 m." }
                     },
                     "additionalProperties": false
                 }
@@ -2878,7 +3396,7 @@ namespace GameplayTools {
         const nlohmann::json s_MoreTools = nlohmann::json::parse(R"JSON([
             {
                 "name": "get_situation",
-                "description": "Compact one-call situation snapshot for decision making - prefer this over calling get_state/get_player/get_player_inventory/get_actors separately. Returns: scene (stage_name, resource, paused); player (position, hp/max_hp, outfit, held_item with ammo, holding_illegal_item, holding_firearm, auto_holster_illegal); live 'alerts' from the game's AI state (status: clear/trespassing/suspicious/searching/alerted/compromised/hunted/arrest/combat, tension, trespassing_spotted, disguise_compromised, body_found, hitman_in_vision, npc question/exclamation marks, enemies alerted/engaged/in combat counts, and hud_status = the game's exact HUD status line: {available, source, state (1-22), text, text_key}, e.g. state 5 'Clear', 13 'Searching', 8 'Hunting', 3 'Hostile Area' - fills in a few seconds after load ('scanning'), and the status line stays 'Clear' while only the separate TRESPASSING banner shows, so trust alerts.trespassing for that); live 'objectives' (total/completed/failed/all_completed and a list with index, category primary/secondary/condition, state in_progress/completed/failed, event); nearby (nearest living actors with distance/outfit/is_guard/is_target/pacified, nearest unowned items with position/illegal/firearm, counts); trespass_memory (known_legal_nodes/known_restricted_nodes, exact_available/exact_used, exact_legal_nodes/exact_restricted_nodes, source 'exact_zones' or 'learned' - exact = the game's ZTrespassingRuleEntity/disguise-zone evaluation for your current outfit); prompts.primary (heuristic prompt reader, same as get_interaction_prompt); and short hints. 'alerts.status' is derived from live flags/counters (clear, trespassing, trespassing_spotted, suspicious, compromised, searching, hunted) - 'hunted' means guards are actively hunting/engaging, possibly open combat. Use a screenshot for geometry and exact on-screen prompt focus. Use radius/actor_limit/item_limit to keep output small.",
+                "description": "Compact one-call situation snapshot for decision making - prefer this over calling get_state/get_player/get_player_inventory/get_actors separately. Returns: scene (stage_name, resource, paused); player (position, hp/max_hp, outfit, held_item with ammo, holding_illegal_item, holding_firearm, auto_holster_illegal); live 'alerts' from the game's AI state (status: clear/trespassing/suspicious/searching/alerted/compromised/hunted/arrest/combat, tension, trespassing_spotted, disguise_compromised, body_found, hitman_in_vision, npc question/exclamation marks, enemies alerted/engaged/in combat counts, and hud_status = the game's exact HUD status line: {available, source, state (1-22), text, text_key}, e.g. state 5 'Clear', 13 'Searching', 8 'Hunting', 3 'Hostile Area' - fills in a few seconds after load ('scanning'), and the status line stays 'Clear' while only the separate TRESPASSING banner shows, so trust alerts.trespassing for that); live 'objectives' (total/completed/failed/all_completed and a list with index, category primary/secondary/condition, state in_progress/completed/failed, event); nearby (nearest living actors with distance/outfit/is_guard/is_target/pacified, nearest unowned items with position/illegal/firearm, counts); trespass_memory (known_legal_nodes/known_restricted_nodes, exact_available/exact_used, exact_legal_nodes/exact_restricted_nodes, source 'exact_zones' or 'learned' - exact = the game's ZTrespassingRuleEntity/disguise-zone evaluation for your current outfit); prompts.primary (heuristic prompt reader, same as get_interaction_prompt); and short hints. 'alerts.status' is derived from live flags/counters (clear, trespassing, trespassing_spotted, suspicious, compromised, searching, hunted) - 'hunted' means guards are actively hunting/engaging, possibly open combat. Use a screenshot for geometry and exact on-screen prompt focus. For contract targets, the Silent Assassin rating heuristic and the run report use get_mission_status. Use radius/actor_limit/item_limit to keep output small.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -2891,6 +3409,11 @@ namespace GameplayTools {
                     },
                     "additionalProperties": false
                 }
+            },
+            {
+                "name": "get_mission_status",
+                "description": "Mission-aware status snapshot for decisions and the end-of-run report: targets (contract targets with status alive/unconscious/dead and targets_summary {total, alive, unconscious, dead, all_down}), live objectives (total/completed/failed/all_completed + list), alerts (same AI state as get_situation.alerts, incl. hud_status = exact HUD status line), rating = Silent Assassin heuristic {rating: clean_so_far | at_risk | silent_assassin_likely | silent_assassin_lost, silent_assassin_possible, violations [non_target_killed, body_found, alarms_or_combat, spotted_or_compromised], warnings [noise_or_crime_noticed], note}, and run = the run report: elapsed_ms, observations, objectives, targets, non_target_kills / non_target_knockouts (+ names), targets_killed/pacified names, bodies_found_seen, alerts_seen {trespassing, trespassing_spotted, suspicious, compromised, searching, hunted, combat}, max_alert, hud_states_seen, rating. The mod observes actor alive->dead/pacified transitions and alert flags on every get_situation / get_area_intel / get_mission_status call during the mission (the ledger resets when the mission scene (re)loads). The rating is a heuristic - the game's own rating / SA violation readout is not read on this build. Use it to check whether targets are down, whether SA is still possible, and for the end-of-mission summary.",
+                "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
             },
             {
                 "name": "reload",
