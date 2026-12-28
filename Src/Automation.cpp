@@ -2612,7 +2612,7 @@ namespace {
                 if (!p_Step.m_Detonate) {
                     if (s_IsDetonator) {
                         s_Result["note"] = "You are now holding the detonator '" + s_AfterHeld.m_Title +
-                            "'. Left-click (mouse_button {button:\"left\", action:\"click\"}) or rerun throw_item with detonate:true to trigger it.";
+                            "'. Nothing is triggered automatically - left-click (mouse_button {button:\"left\", action:\"click\"}) whenever you want to detonate; move to a safe distance first.";
                     }
                     return Done(s_Result);
                 }

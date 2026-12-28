@@ -1,6 +1,6 @@
 # HitmanMCP Roadmap
 
-Working notes for what to add or improve next. Current release: **v0.11.1** (66 tools) - AI-tester complaint fixes (C-01...C-26), real game HUD Silent Assassin indicator, cached exact-zone maps, overlay-free screenshots, save/menu info, legit playstyle, `follow_actor` / `interact_with_current_prompt` / `throw_item` helpers, detour + stuck-waypoint routing and live area dynamics on top of the v0.11 mission-aware stealth scope.
+Working notes for what to add or improve next. Current release: **v0.11.1.1** (66 tools) - AI-tester complaint fixes (C-01...C-26), real game HUD Silent Assassin indicator, cached exact-zone maps, overlay-free screenshots, save/menu info, legit playstyle, `follow_actor` / `interact_with_current_prompt` / `throw_item` helpers, detour + stuck-waypoint routing and live area dynamics on top of the v0.11 mission-aware stealth scope.
 
 Focus for the next versions is **reliability and awareness**, not adding more raw tools.
 
@@ -74,6 +74,12 @@ Shipped in 0.11.1 (66 tools; +`set_playstyle`, `follow_actor`, `interact_with_cu
   - C-25/C-26: actor motion tracking, `approaching_enforcers`, `estimated_safe_window_seconds`, `safe_to` heuristic flags, `get_situation.player.live` (stance, velocity, dragging body, current job), attention meters, item `in_reach`.
 - **`throw_item`** (new async tool): equips a throwable/explosive from the inventory, holds RMB (throw-aim stance), aims at the optional target, left-clicks to throw, verifies the item left the hand and reports where it landed; optional `detonate:true` triggers a remote-explosive detonator after `detonate_delay_ms` and verifies the detonator was consumed. Refuses firearms (`shoot` is firearms-only). `held_item.id` now resolves to the real scene entity id.
 
+## v0.11.1.1 - throw_item note fix (shipped in 0.11.1.1)
+
+Patch release, same 66 tools:
+- Fixed the `throw_item {detonate:false}` result note: it wrongly suggested rerunning `throw_item` with `detonate:true` to trigger the held detonator (that fails because the detonator is not holdable). The note now states that nothing is triggered automatically and that a manual left click (`mouse_button {button:"left", action:"click"}`) triggers it whenever you want, after moving to a safe distance.
+- Version bump only otherwise.
+
 ## Known bugs / AI complaints
 
 Bugs and complaints reported by AI testers are tracked separately in [`AI_COMPLAINTS.md`](AI_COMPLAINTS.md) (`C-01` ... `C-26`, from the astra 6.3 review of v0.11.0). All items were addressed in v0.11.1 (21 FIXED, 5 PARTIAL - see the file for exact limits); reports from new tester runs can be added there.
@@ -101,6 +107,6 @@ Bugs and complaints reported by AI testers are tracked separately in [`AI_COMPLA
 
 ## Recommended order
 
-1. ~~v0.8~~ (shipped), ~~v0.9 stealth~~ (shipped), ~~v0.10 interaction layer~~ (shipped), ~~v0.10.1 stable ground~~ (shipped), ~~v0.11 mission-aware stealth~~ (shipped), ~~v0.11.1 complaint fixes + throwables~~ (shipped).
+1. ~~v0.8~~ (shipped), ~~v0.9 stealth~~ (shipped), ~~v0.10 interaction layer~~ (shipped), ~~v0.10.1 stable ground~~ (shipped), ~~v0.11 mission-aware stealth~~ (shipped), ~~v0.11.1 complaint fixes + throwables~~ (shipped), ~~v0.11.1.1 throw_item note fix~~ (shipped).
 2. Next: quality work that is cheap and visible - in-repo test scenarios, online guard, diagnostics.
 3. Then the v0.12 candidates: real rating/SA violation RE, agent journal, prompt focus RE.
