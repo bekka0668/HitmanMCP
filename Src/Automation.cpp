@@ -81,6 +81,7 @@ namespace {
         WalkXyz,
         AimAt,
         Shoot,
+        ThrowItem,
         EquipItem,
         PickUp,
         TakeDisguise,
@@ -100,6 +101,7 @@ namespace {
             case StepType::WalkXyz: return "walk_xyz";
             case StepType::AimAt: return "aim_at";
             case StepType::Shoot: return "shoot";
+            case StepType::ThrowItem: return "throw_item";
             case StepType::EquipItem: return "equip_item";
             case StepType::PickUp: return "pickup";
             case StepType::TakeDisguise: return "take_disguise";
@@ -172,6 +174,10 @@ namespace {
         bool m_MatchFirearm = false;
         int m_MaxCycles = 12;
 
+        // ThrowItem
+        bool m_Detonate = false;          // after throwing, if a detonator is in hand, left-click to trigger it
+        int64_t m_DetonateDelayMs = 1200; // wait after the throw before triggering the detonator
+
         // Walk extras
         bool m_Crouch = false;      // toggle crouch on at the start of the walk (C)
         bool m_OpenDoors = true;    // when blocked near a door, turn to it and press E, then re-plan
@@ -241,6 +247,18 @@ namespace {
         std::vector<std::string> m_SeenItemKeys;
         std::vector<std::string> m_SeenItemTitles;
         bool m_AlreadyEquipped = false;
+        // ThrowItem: held item before the throw, retry/verify bookkeeping and the pending
+        // result kept while waiting to detonate.
+        uint64_t m_HeldBeforeEntity = 0;
+        std::string m_HeldBeforeItemId;
+        std::string m_HeldBeforeTitle;
+        std::string m_DetonatorItemId;
+        std::string m_DetonatorTitle;
+        int m_ThrowTries = 0;
+        int m_DetonateTries = 0;
+        uint64_t m_ThrowVerifyAt = 0;
+        uint64_t m_DetonateAt = 0;
+        nlohmann::json m_ThrowResult;
         // Interaction steps (pickup / take_disguise / drag_body / dump_body).
         int m_InteractPhase = 0;
         int m_InteractTries = 0;
@@ -633,6 +651,24 @@ namespace {
             s_Step.m_TimeoutMs = ToolArgs::ClampedInt(p_Obj, "timeout_ms", s_DefaultTimeout, 100, 600000);
             return s_Step;
         }
+        if (s_Type == "throw_item" || s_Type == "throw") {
+            s_Step.m_Type = StepType::ThrowItem;
+            for (const char* s_Key : { "query", "item", "title" }) {
+                if (ToolArgs::Has(p_Obj, s_Key)) {
+                    s_Step.m_ItemQuery = ToolArgs::String(p_Obj, s_Key, true);
+                    break;
+                }
+            }
+            s_Step.m_Target = ParseTarget(p_Obj, false);
+            s_Step.m_ToleranceDeg = static_cast<float>(ClampF(static_cast<float>(ToolArgs::Number(p_Obj, "tolerance_deg", false, 1.5)), 0.05f, 15.0f));
+            s_Step.m_AimSettleMs = ToolArgs::ClampedInt(p_Obj, "aim_ms", 500, 0, 5000);
+            s_Step.m_HoldMs = ToolArgs::ClampedInt(p_Obj, "hold_ms", 120, 20, 3000);
+            s_Step.m_MaxTries = static_cast<int>(ToolArgs::ClampedInt(p_Obj, "max_tries", 2, 1, 5));
+            s_Step.m_Detonate = ToolArgs::Bool(p_Obj, "detonate", false, false);
+            s_Step.m_DetonateDelayMs = ToolArgs::ClampedInt(p_Obj, "detonate_delay_ms", 1200, 0, 30000);
+            s_Step.m_TimeoutMs = ToolArgs::ClampedInt(p_Obj, "timeout_ms", 15000, 100, 180000);
+            return s_Step;
+        }
         if (s_Type == "equip_item") {
             s_Step.m_Type = StepType::EquipItem;
             if (ToolArgs::Has(p_Obj, "query")) {
@@ -652,7 +688,7 @@ namespace {
             s_Step.m_TimeoutMs = ToolArgs::ClampedInt(p_Obj, "timeout_ms", static_cast<int64_t>(s_Step.m_MaxCycles) * 3000 + 6000, 100, 180000);
             return s_Step;
         }
-        throw ToolArgs::Error("Unknown sequence step type: '" + s_Type + "'. Supported: key, mousemove, mousebutton, mousewheel, wait, walk_to, walk_xyz, aim_at, shoot, equip_item, pickup, take_disguise, drag_body, dump_body.");
+        throw ToolArgs::Error("Unknown sequence step type: '" + s_Type + "'. Supported: key, mousemove, mousebutton, mousewheel, wait, walk_to, walk_xyz, aim_at, shoot, throw_item, equip_item, pickup, take_disguise, drag_body, dump_body, follow_actor.");
     }
 
     ZActor* FindActorById(const uint64_t p_Id) {
@@ -2344,6 +2380,331 @@ namespace {
         }
     }
 
+    // Throw a held throwable (Remote Explosive, Flash Grenade, Coin, brick, ...).
+    // HITMAN throwables do nothing on a plain left click: the throw-aim stance has to be
+    // entered first by holding right mouse (the trajectory arc appears), then left click
+    // releases the throw. Remote explosives put an "Explosive Detonator" in the hand after
+    // the throw; a left click while holding the detonator triggers it (optional `detonate`).
+    TickResult TickThrowItem(Step& p_Step, StepState& p_State, const uint64_t p_Now) {
+        if (p_State.m_Stage == 0) {
+            p_State.m_Stage = 10;
+            p_State.m_DeadlineAt = p_Now + static_cast<uint64_t>(p_Step.m_TimeoutMs);
+            p_State.m_ForegroundFails = 0;
+            p_State.m_ThrowTries = 0;
+            p_State.m_DetonateTries = 0;
+            p_State.m_ThrowVerifyAt = 0;
+            p_State.m_DetonateAt = 0;
+            p_State.m_HeldBeforeEntity = 0;
+            p_State.m_HeldBeforeItemId.clear();
+            p_State.m_HeldBeforeTitle.clear();
+            p_State.m_DetonatorItemId.clear();
+            p_State.m_DetonatorTitle.clear();
+            p_State.m_ThrowResult = nullptr;
+            p_State.m_LmbDown = false;
+            p_State.m_RmbDown = false;
+        }
+        if (IsPaused()) {
+            return Fail(PausedMessage("throwing cannot start right now"));
+        }
+        if (!InputTools::EnsureForeground(true)) {
+            if (!InputTools::StealFocusEnabled()) {
+                return Fail("The HITMAN window is not in the foreground, so mouse input cannot be injected cleanly. Call focus_game to bring the game to the front (if that is okay for the user), focus the game window yourself, or set steal_focus = true in hitmanmcp.ini.");
+            }
+            if (++p_State.m_ForegroundFails > 60) {
+                return Fail("The game window could not be brought to the foreground; cannot inject mouse input. Click the game window once or call focus_game.");
+            }
+            return Running();
+        }
+        p_State.m_ForegroundFails = 0;
+
+        SVector3 s_Target{};
+        const bool s_HasTarget = p_Step.m_Target.IsSet();
+
+        switch (p_State.m_Stage) {
+            case 10: {
+                const GameplayTools::HeldItemInfo s_Held = GameplayTools::GetHeldItemInfo();
+                if (!p_Step.m_ItemQuery.empty() && !HeldItemMatchesSpec(p_Step, s_Held)) {
+                    if (!s_Held.m_HasItem) {
+                        return Fail("No item is in hand for throw_item (query '" + p_Step.m_ItemQuery +
+                            "'). Pass 'query' to the throw_item tool so it equips the item first, or add an equip_item step before throw_item.");
+                    }
+                    return Fail("The item in hand is '" + s_Held.m_Title + "' but throw_item requested '" + p_Step.m_ItemQuery +
+                        "'. Add an equip_item step before throw_item (the throw_item tool equips automatically when 'query' is passed).");
+                }
+                if (!s_Held.m_HasItem) {
+                    return Fail("No item is in hand. Pass 'query' (e.g. 'Remote Explosive', 'Flash Grenade', 'Coin') so throw_item equips it first, or call equip_item first.");
+                }
+                if (s_Held.m_IsFirearm) {
+                    return Fail("The item in hand ('" + s_Held.m_Title + "') is a firearm. throw_item is for throwables/explosives; use shoot to fire a gun, or pass query / equip a throwable first.");
+                }
+                if (!s_Held.m_Holdable) {
+                    return Fail("The item in hand ('" + s_Held.m_Title + "') is not a throwable item (holdable=false). If it is a detonator, press left mouse button to trigger it (mouse_button {button:\"left\", action:\"click\"}); to blow up a Remote Explosive, throw the explosive first with throw_item {query:\"Remote Explosive\"}.");
+                }
+                p_State.m_HeldBeforeEntity = s_Held.m_EntityId;
+                p_State.m_HeldBeforeItemId = s_Held.m_ItemId;
+                p_State.m_HeldBeforeTitle = s_Held.m_Title;
+                p_State.m_Stage = 1;
+                p_State.m_Phase = 0;
+                return Running();
+            }
+            case 1: {
+                // Optional pre-alignment at the target before raising the throw stance.
+                if (!s_HasTarget) {
+                    p_State.m_Stage = 2;
+                    return Running();
+                }
+                if (!ResolveTarget(p_Step.m_Target, s_Target)) {
+                    return Fail("Throw target actor was not found (it may have despawned or died).");
+                }
+                AimStepResult s_Aim = AimControllerTick(p_State, s_Target, p_Step.m_ToleranceDeg, p_Now);
+                if (s_Aim.m_Failed) {
+                    return Fail(s_Aim.m_Error);
+                }
+                if (s_Aim.m_Done) {
+                    p_State.m_Stage = 2;
+                    p_State.m_Phase = 0;
+                }
+                return Running();
+            }
+            case 2: {
+                // Enter the throw-aim stance: hold right mouse (trajectory arc appears).
+                if (!p_State.m_RmbDown) {
+                    InputTools::InjectMouseButton("right", true);
+                    p_State.m_RmbDown = true;
+                    // The stance changes the camera zoom/sensitivity; re-learn the calibration.
+                    p_State.m_CalibYawExpected = 0.0f;
+                    p_State.m_CalibYawMeasured = 0.0f;
+                    p_State.m_CalibPitchExpected = 0.0f;
+                    p_State.m_CalibPitchMeasured = 0.0f;
+                    p_State.m_CalibStartedAt = p_Now;
+                }
+                p_State.m_PhaseAt = p_Now;
+                p_State.m_Stage = 3;
+                return Running();
+            }
+            case 3: {
+                // Settle in the stance while fine-tuning the aim, then pull the trigger.
+                const uint64_t s_Settle = static_cast<uint64_t>(p_Step.m_AimSettleMs);
+                if (s_HasTarget) {
+                    if (!ResolveTarget(p_Step.m_Target, s_Target)) {
+                        ReleaseShootButtons(p_State);
+                        return Fail("Throw target actor was not found while aiming.");
+                    }
+                    AimStepResult s_Aim = AimControllerTick(p_State, s_Target, p_Step.m_ToleranceDeg, p_Now);
+                    if (s_Aim.m_Failed) {
+                        ReleaseShootButtons(p_State);
+                        return Fail(s_Aim.m_Error);
+                    }
+                    if (!s_Aim.m_Done || (p_Now - p_State.m_PhaseAt) < s_Settle) {
+                        return Running();
+                    }
+                }
+                else if ((p_Now - p_State.m_PhaseAt) < s_Settle) {
+                    return Running();
+                }
+                InputTools::InjectMouseButton("left", true);
+                p_State.m_LmbDown = true;
+                p_State.m_PhaseAt = p_Now;
+                p_State.m_Stage = 4;
+                return Running();
+            }
+            case 4: {
+                // Hold the trigger briefly (a longer hold helps if the first try was swallowed).
+                const uint64_t s_Hold = static_cast<uint64_t>(p_Step.m_HoldMs + p_State.m_ThrowTries * 80);
+                if ((p_Now - p_State.m_PhaseAt) < s_Hold) {
+                    return Running();
+                }
+                if (p_State.m_LmbDown) {
+                    InputTools::InjectMouseButton("left", false);
+                    p_State.m_LmbDown = false;
+                }
+                p_State.m_PhaseAt = p_Now;
+                p_State.m_Stage = 5;
+                return Running();
+            }
+            case 5: {
+                // Let the throw animation play, release the stance, then verify.
+                if ((p_Now - p_State.m_PhaseAt) < 300) {
+                    return Running();
+                }
+                if (p_State.m_RmbDown) {
+                    InputTools::InjectMouseButton("right", false);
+                    p_State.m_RmbDown = false;
+                }
+                p_State.m_ThrowVerifyAt = p_Now;
+                p_State.m_Stage = 6;
+                return Running();
+            }
+            case 6: {
+                const uint64_t s_WindowMs = 2200;
+                const GameplayTools::HeldItemInfo s_NowHeld = GameplayTools::GetHeldItemInfo();
+                const bool s_LeftHand = !s_NowHeld.m_HasItem ||
+                    s_NowHeld.m_ItemId != p_State.m_HeldBeforeItemId ||
+                    s_NowHeld.m_Title != p_State.m_HeldBeforeTitle ||
+                    (s_NowHeld.m_EntityId != 0 && p_State.m_HeldBeforeEntity != 0 && s_NowHeld.m_EntityId != p_State.m_HeldBeforeEntity);
+                if (s_LeftHand) {
+                    // The item left the hand. Give the throw a moment to fly/land and the
+                    // game to put a detonator (remote explosives) in hand before reporting.
+                    ++p_State.m_ThrowTries;
+                    p_State.m_ThrowVerifyAt = p_Now;
+                    p_State.m_Stage = 11;
+                    return Running();
+                }
+                if ((p_Now - p_State.m_ThrowVerifyAt) < s_WindowMs) {
+                    return Running();
+                }
+                // The item is still in hand: the click was swallowed or the stance did not register.
+                ++p_State.m_ThrowTries;
+                if (p_State.m_ThrowTries >= p_Step.m_MaxTries) {
+                    ReleaseShootButtons(p_State);
+                    return Fail("The item did not leave the hand after " + std::to_string(p_State.m_ThrowTries) +
+                        " attempt(s); still holding '" + s_NowHeld.m_Title + "'. The game may be paused or in an animation, or the throw stance did not register. Wait a moment and retry, or call cancel_action / use mouse_button right down + left click manually.");
+                }
+                ReleaseShootButtons(p_State);
+                p_State.m_Stage = 2;
+                p_State.m_Phase = 0;
+                p_State.m_PhaseAt = p_Now;
+                return Running();
+            }
+            case 11: {
+                // Short settle so the thrown item has flown / landed and the game has put a
+                // detonator in hand (remote explosives) before sampling the final state.
+                if ((p_Now - p_State.m_ThrowVerifyAt) < 1000) {
+                    return Running();
+                }
+                const GameplayTools::HeldItemInfo s_AfterHeld = GameplayTools::GetHeldItemInfo();
+                nlohmann::json s_Result;
+                s_Result["thrown"] = true;
+                s_Result["item"] = {
+                    { "title", p_State.m_HeldBeforeTitle },
+                    { "item_id", p_State.m_HeldBeforeItemId }
+                };
+                s_Result["attempts"] = p_State.m_ThrowTries;
+                s_Result["verified"] = s_AfterHeld.m_HasItem ? "held_item_changed" : "hand_empty";
+                s_Result["input_accepted"] = true;
+                s_Result["held_item_after"] = s_AfterHeld.m_HasItem ? GameplayTools::GetHeldItemJson() : nlohmann::json(nullptr);
+                s_Result["now_holding"] = s_AfterHeld.m_HasItem ? nlohmann::json(s_AfterHeld.m_Title) : nlohmann::json(nullptr);
+                if (const nlohmann::json s_World = GameplayTools::FindNearestItemWithItemIdJson(p_State.m_HeldBeforeItemId); !s_World.is_null()) {
+                    s_Result["thrown_item_world"] = s_World;
+                }
+                if (s_HasTarget) {
+                    SVector3 s_AimPoint{};
+                    if (ResolveTarget(p_Step.m_Target, s_AimPoint)) {
+                        CameraView s_Camera;
+                        if (GetCameraView(s_Camera)) {
+                            s_Result["aim"] = {
+                                { "aligned", true },
+                                { "target", VecJson(s_AimPoint) },
+                                { "camera_forward", VecJson(s_Camera.Forward) }
+                            };
+                        }
+                    }
+                }
+                const std::string s_AfterLower = ToLowerCopyA(s_AfterHeld.m_Title);
+                const bool s_IsDetonator = s_AfterHeld.m_HasItem && s_AfterLower.find("detonat") != std::string::npos;
+                s_Result["detonator_ready"] = s_IsDetonator;
+                if (s_IsDetonator) {
+                    s_Result["detonator"] = {
+                        { "title", s_AfterHeld.m_Title },
+                        { "item_id", s_AfterHeld.m_ItemId }
+                    };
+                }
+                if (!p_Step.m_Detonate) {
+                    if (s_IsDetonator) {
+                        s_Result["note"] = "You are now holding the detonator '" + s_AfterHeld.m_Title +
+                            "'. Left-click (mouse_button {button:\"left\", action:\"click\"}) or rerun throw_item with detonate:true to trigger it.";
+                    }
+                    return Done(s_Result);
+                }
+                p_State.m_ThrowResult = s_Result;
+                p_State.m_DetonatorItemId = s_AfterHeld.m_ItemId;
+                p_State.m_DetonatorTitle = s_AfterHeld.m_Title;
+                if (!s_IsDetonator) {
+                    s_Result["detonate_requested"] = true;
+                    s_Result["detonated"] = false;
+                    s_Result["detonate_verified"] = nullptr;
+                    s_Result["detonate_skipped"] = "no_detonator_in_hand";
+                    s_Result["note"] = s_AfterHeld.m_HasItem
+                        ? "Thrown '" + p_State.m_HeldBeforeTitle + "', but the item now in hand ('" + s_AfterHeld.m_Title + "') is not a detonator; nothing was detonated."
+                        : "Thrown '" + p_State.m_HeldBeforeTitle + "', but no detonator is in hand; nothing was detonated.";
+                    return Done(s_Result);
+                }
+                p_State.m_DetonateAt = p_Now + static_cast<uint64_t>(p_Step.m_DetonateDelayMs);
+                p_State.m_DetonateTries = 0;
+                p_State.m_Stage = 7;
+                return Running();
+            }
+            case 7: {
+                // Wait the detonate delay, make sure the detonator is still in hand, then click.
+                if (p_Now < p_State.m_DetonateAt) {
+                    return Running();
+                }
+                const GameplayTools::HeldItemInfo s_NowHeld = GameplayTools::GetHeldItemInfo();
+                if (!s_NowHeld.m_HasItem || s_NowHeld.m_ItemId != p_State.m_DetonatorItemId) {
+                    nlohmann::json s_Result = p_State.m_ThrowResult;
+                    s_Result["detonate_requested"] = true;
+                    s_Result["detonated"] = true;
+                    s_Result["detonate_verified"] = "detonator_gone_before_trigger";
+                    s_Result["held_item_after_detonation"] = GameplayTools::GetHeldItemJson();
+                    s_Result["note"] = "Thrown '" + p_State.m_HeldBeforeTitle + "'. The detonator left the hand before the trigger click (it may already have been triggered).";
+                    return Done(s_Result);
+                }
+                InputTools::InjectMouseButton("left", true);
+                p_State.m_LmbDown = true;
+                p_State.m_PhaseAt = p_Now;
+                p_State.m_Stage = 8;
+                return Running();
+            }
+            case 8: {
+                if ((p_Now - p_State.m_PhaseAt) < static_cast<uint64_t>(p_Step.m_HoldMs)) {
+                    return Running();
+                }
+                if (p_State.m_LmbDown) {
+                    InputTools::InjectMouseButton("left", false);
+                    p_State.m_LmbDown = false;
+                }
+                p_State.m_PhaseAt = p_Now;
+                p_State.m_Stage = 9;
+                return Running();
+            }
+            case 9: {
+                // Verify the detonation: the detonator is consumed from the hand.
+                const GameplayTools::HeldItemInfo s_NowHeld = GameplayTools::GetHeldItemInfo();
+                const bool s_Consumed = !s_NowHeld.m_HasItem || s_NowHeld.m_ItemId != p_State.m_DetonatorItemId;
+                if (s_Consumed) {
+                    nlohmann::json s_Result = p_State.m_ThrowResult;
+                    s_Result["detonate_requested"] = true;
+                    s_Result["detonated"] = true;
+                    s_Result["detonate_verified"] = "detonator_consumed";
+                    s_Result["held_item_after_detonation"] = GameplayTools::GetHeldItemJson();
+                    s_Result["note"] = "Thrown '" + p_State.m_HeldBeforeTitle + "' and detonated it.";
+                    return Done(s_Result);
+                }
+                if ((p_Now - p_State.m_PhaseAt) < 1800) {
+                    return Running();
+                }
+                ++p_State.m_DetonateTries;
+                if (p_State.m_DetonateTries >= 3) {
+                    nlohmann::json s_Result = p_State.m_ThrowResult;
+                    s_Result["detonate_requested"] = true;
+                    s_Result["detonated"] = false;
+                    s_Result["detonate_verified"] = nullptr;
+                    s_Result["detonate_attempts"] = p_State.m_DetonateTries;
+                    s_Result["held_item_after"] = GameplayTools::GetHeldItemJson();
+                    s_Result["note"] = "Thrown '" + p_State.m_HeldBeforeTitle + "', but the detonator is still in hand after " +
+                        std::to_string(p_State.m_DetonateTries) +
+                        " left click(s). The click may have been swallowed by an animation or the game is paused; click again with mouse_button {button:\"left\", action:\"click\"}.";
+                    return Done(s_Result);
+                }
+                p_State.m_DetonateAt = p_Now + 400;
+                p_State.m_Stage = 7;
+                return Running();
+            }
+            default:
+                return Fail("Internal throw_item state error.");
+        }
+    }
+
     TickResult TickShoot(Step& p_Step, StepState& p_State, const uint64_t p_Now) {
         if (p_State.m_Stage == 0) {
             p_State.m_Stage = 10; // first make sure a firearm is actually in hand
@@ -3124,6 +3485,7 @@ namespace Automation {
             case StepType::WalkXyz: s_Result = TickWalk(s_Step, s_State, p_NowMs); break;
             case StepType::AimAt: s_Result = TickAim(s_Step, s_State, p_NowMs); break;
             case StepType::Shoot: s_Result = TickShoot(s_Step, s_State, p_NowMs); break;
+            case StepType::ThrowItem: s_Result = TickThrowItem(s_Step, s_State, p_NowMs); break;
             case StepType::EquipItem: s_Result = TickEquipItem(s_Step, s_State, p_NowMs); break;
             case StepType::PickUp: s_Result = TickPickUp(s_Step, s_State, p_NowMs); break;
             case StepType::TakeDisguise: s_Result = TickTakeDisguise(s_Step, s_State, p_NowMs); break;
@@ -3139,7 +3501,7 @@ namespace Automation {
         }
         if (s_Result.m_Done) {
             if (s_Step.m_Type != StepType::AimAt && s_Step.m_Type != StepType::Shoot &&
-                s_Step.m_Type != StepType::EquipItem && !AnyActorBeingDragged()) {
+                s_Step.m_Type != StepType::ThrowItem && s_Step.m_Type != StepType::EquipItem && !AnyActorBeingDragged()) {
                 try {
                     NudgeCameraPitchUpIfNeeded(g_Job.m_StateData);
                 }
@@ -3555,6 +3917,24 @@ namespace Automation {
             p_Result = McpToolResult{ false, JobStatusJson() };
             return true;
         }
+        if (p_Name == "throw_item" || p_Name == "throw") {
+            std::vector<Step> s_Steps;
+            Step s_Throw = ParseStep(p_Arguments, "throw_item");
+            if (!s_Throw.m_ItemQuery.empty()) {
+                // Equip the requested item first (skipped automatically when it is already
+                // in hand, or when it is a firearm -> the throw step refuses firearms).
+                nlohmann::json s_EquipArgs = {
+                    { "query", s_Throw.m_ItemQuery },
+                    { "max_cycles", 12 },
+                    { "timeout_ms", 42000 }
+                };
+                s_Steps.push_back(ParseStep(s_EquipArgs, "equip_item"));
+            }
+            s_Steps.push_back(std::move(s_Throw));
+            StartJob("throw_item", std::move(s_Steps), s_Now);
+            p_Result = McpToolResult{ false, JobStatusJson() };
+            return true;
+        }
         if (p_Name == "walk_path") {
             if (!p_Arguments.is_object() || !p_Arguments.contains("waypoints") || !p_Arguments["waypoints"].is_array()) {
                 throw ToolArgs::Error("walk_path requires a 'waypoints' array of {x, y, z?} objects.");
@@ -3786,8 +4166,31 @@ namespace Automation {
                 }
             },
             {
+                "name": "throw_item",
+                "description": "Throw a held throwable/explosive (Remote Explosive, Flash Grenade, Coin, ...) using injected mouse input (async job; poll get_action_status). HITMAN throwables need the throw-aim stance: hold right mouse (RMB; the trajectory arc appears), aim, then left click to throw - a plain left click alone does nothing. Pass 'query' (e.g. 'Remote Explosive', 'Coin') to equip the item from the inventory first (the job runs equip_item then throw); without 'query' the item already in hand is thrown. Optional target x/y/z or actor_id / actor_name (+ part) aims the camera / throw arc at the target (throw strength is fixed). Steps: aim -> hold RMB -> settle (aim_ms) -> left click hold_ms -> release RMB -> VERIFY the item left the hand (held_item changed or hand empty; remote explosives leave an 'Explosive Detonator' in hand). Retries up to max_tries if the throw did not register. Refuses firearms (use shoot) and non-holdable items. With detonate:true, if a detonator is in hand after the throw, waits detonate_delay_ms then left-clicks it and verifies it was consumed (e.g. throw_item {query:'Remote Explosive', x, y, z, detonate:true, detonate_delay_ms:1500}). Result: thrown:true, item, attempts, verified ('held_item_changed'|'hand_empty'), held_item_after, now_holding, detonator_ready, thrown_item_world {position,distance}, aim?, detonate_requested, detonated, detonate_verified ('detonator_consumed' or null), detonate_skipped, note.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string", "description": "Item title/item-id substring to equip first, e.g. 'Remote Explosive', 'Flash Grenade', 'Coin'. Optional if the throwable is already in hand." },
+                        "item": { "type": "string", "description": "Alias for query." },
+                        "x": { "type": "number" }, "y": { "type": "number" }, "z": { "type": "number" },
+                        "actor_id": { "type": [ "integer", "string" ], "description": "Target actor runtime entity id." },
+                        "actor_name": { "type": "string", "description": "Target actor name or unique substring." },
+                        "part": { "type": "string", "enum": [ "head", "torso", "center", "feet" ], "description": "Actor body part to aim at. Default head." },
+                        "tolerance_deg": { "type": "number", "minimum": 0.05, "maximum": 15, "description": "Aim tolerance. Default 1.5 degrees." },
+                        "aim_ms": { "type": "integer", "minimum": 0, "maximum": 5000, "description": "Settle time in the throw stance before releasing the throw. Default 500." },
+                        "hold_ms": { "type": "integer", "minimum": 20, "maximum": 3000, "description": "How long to hold the left mouse button for the throw. Default 120." },
+                        "max_tries": { "type": "integer", "minimum": 1, "maximum": 5, "description": "How many throw attempts before failing if the item stays in hand. Default 2." },
+                        "detonate": { "type": "boolean", "description": "After throwing, if a detonator is in hand (e.g. Explosive Detonator), left-click to trigger it. Default false." },
+                        "detonate_delay_ms": { "type": "integer", "minimum": 0, "maximum": 30000, "description": "Wait after the throw before triggering the detonator. Default 1200." },
+                        "timeout_ms": { "type": "integer", "minimum": 100, "maximum": 180000, "description": "Timeout for the throw/detonate step (after equipping). Default 15000." }
+                    },
+                    "additionalProperties": false
+                }
+            },
+            {
                 "name": "run_sequence",
-                "description": "Start an asynchronous sequence of input/automation steps executed in order on the game thread. Step types: key {key, action?=press|down|up, hold_ms?}, mousemove {dx,dy} or {x,y absolute client}, mousebutton {button?, action?=click|down|up, hold_ms?, x?,y?}, mousewheel {delta}, wait {ms}, walk_xyz {x,y,z,tolerance?,run?,timeout_ms?} (reasoning-grid pathfinding, preferred), walk_to {x,y,z?,tolerance?,run?,timeout_ms?,teleport_if_stuck?} (straight line), aim_at {target...,tolerance_deg?,timeout_ms?}, shoot {target?,use_aim?,rounds?,hold_ms?,gap_ms?,aim_ms?,timeout_ms?} (auto-draws a holstered firearm and auto-reloads; same as the shoot tool), equip_item {query?, firearm?, max_cycles?} (equip an inventory item by name, same as the equip_item tool). This is the best way to combine movement, interaction keys, disguise, subdue and shooting into one macro. Poll get_action_status for progress/results.",
+                "description": "Start an asynchronous sequence of input/automation steps executed in order on the game thread. Step types: key {key, action?=press|down|up, hold_ms?}, mousemove {dx,dy} or {x,y absolute client}, mousebutton {button?, action?=click|down|up, hold_ms?, x?,y?}, mousewheel {delta}, wait {ms}, walk_xyz {x,y,z,tolerance?,run?,timeout_ms?} (reasoning-grid pathfinding, preferred), walk_to {x,y,z?,tolerance?,run?,timeout_ms?,teleport_if_stuck?} (straight line), aim_at {target...,tolerance_deg?,timeout_ms?}, shoot {target?,use_aim?,rounds?,hold_ms?,gap_ms?,aim_ms?,timeout_ms?} (auto-draws a holstered firearm and auto-reloads; same as the shoot tool), throw_item {query?, target?, detonate?, detonate_delay_ms?, hold_ms?, aim_ms?, max_tries?} (RMB throw stance + click, verifies the throw; put equip_item before it in a sequence), equip_item {query?, firearm?, max_cycles?} (equip an inventory item by name, same as the equip_item tool). This is the best way to combine movement, interaction keys, disguise, subdue and shooting into one macro. Poll get_action_status for progress/results.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -3804,7 +4207,7 @@ namespace Automation {
             },
             {
                 "name": "get_action_status",
-                "description": "Get the status of the current/last automated action: id, name, state (idle, running, done, failed, cancelled), current step (step_index/step_count/current_step_type), message, elapsed time, drag_recoveries (hide_body: how many times a lost body drag was auto-recovered), per-step results and error if failed. Poll this after walk_to_xyz/walk_to/walk_path/aim_at/shoot/run_sequence/equip_item/pick_up_item/take_disguise/hide_body.",
+                "description": "Get the status of the current/last automated action: id, name, state (idle, running, done, failed, cancelled), current step (step_index/step_count/current_step_type), message, elapsed time, drag_recoveries (hide_body: how many times a lost body drag was auto-recovered), per-step results and error if failed. Poll this after walk_to_xyz/walk_to/walk_path/aim_at/shoot/throw_item/follow_actor/run_sequence/equip_item/pick_up_item/take_disguise/hide_body.",
                 "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
             },
             {

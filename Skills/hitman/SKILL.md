@@ -18,7 +18,7 @@ these rules in the MCP `initialize` instructions and exposes the full text via `
    held item + ammo, live `alerts`, live `objectives`, nearby actors/items and short hints in
    one compact call.
 2. One async action at a time. `walk_to_xyz`, `walk_to`, `walk_path`, `aim_at`, `shoot`,
-   `run_sequence`, `equip_item` return a job immediately; poll `get_action_status` until
+   `run_sequence`, `equip_item`, `throw_item` return a job immediately; poll `get_action_status` until
    `state` is `done`, `failed` or `cancelled`. Starting a new action cancels the running one.
    Use `cancel_action` to stop. (`reload`, `holster_item`, `press_key`, `list_*`, `get_situation`
    are synchronous.)
@@ -303,6 +303,20 @@ these rules in the MCP `initialize` instructions and exposes the full text via `
   press `H` to put it away. To use it again just call `shoot` (it auto-draws and auto-reloads)
   or `equip_item {firearm: true}` then `shoot`; `H` also unholsters the last item when the
   hands are empty, but `shoot` / `equip_item` are the reliable ways.
+- **Throwing items & remote explosives**: HITMAN throwables (Remote Explosive, Flash Grenade,
+  Coin, brick...) need the throw-aim stance: hold right mouse (`RMB`, the trajectory arc
+  appears), aim, then left click to throw - a plain left click does nothing. Use
+  `throw_item {query?, x/y/z or actor_id|actor_name (+ part)?, detonate?, detonate_delay_ms?}`
+  (async job; poll `get_action_status`): it equips `query` from the inventory first when
+  needed, holds RMB, aims at the optional target, left-clicks to throw, releases RMB and
+  verifies the item left the hand (`thrown: true`, `verified: held_item_changed` or
+  `hand_empty`, `held_item_after`, `thrown_item_world`). After throwing a Remote Explosive you
+  hold an `Explosive Detonator` (`detonator_ready: true`): either left-click (`mouse_button
+  {button: "left"}`) or pass `detonate: true` so the job waits `detonate_delay_ms` (default
+  1200 ms), left-clicks the detonator and verifies it was consumed (`detonated: true`,
+  `detonate_verified: detonator_consumed`). Firearms are refused (`shoot` is firearms-only),
+  and the detonator itself is not throwable. Example:
+  `throw_item {query: "Remote Explosive", x, y, z, detonate: true, detonate_delay_ms: 1500}`.
 
 ## Items and interactions
 

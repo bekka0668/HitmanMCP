@@ -33,6 +33,8 @@ namespace GameplayTools {
         bool m_HasItem = false;
         bool m_IsFirearm = false;
         bool m_Illegal = false;
+        bool m_Holdable = false;
+        uint64_t m_EntityId = 0;
         std::string m_Title;
         std::string m_ItemId;
     };
@@ -74,6 +76,11 @@ namespace GameplayTools {
         std::string m_Error;
     };
     ItemTargetInfo FindItemTarget(const std::string& p_ItemId, const std::string& p_Query, bool p_IncludeOwned = false);
+
+    // Nearest world ZHM5Item (held, dropped or lying around) whose item GUID equals p_ItemId,
+    // nearest to the player first. Used by throw_item to report where the thrown item landed.
+    // Returns null when no matching item exists.
+    nlohmann::json FindNearestItemWithItemIdJson(const std::string& p_ItemId);
 
     // Interaction data from the scene's ZHM5ActionManager.
     struct DoorActionInfo {

@@ -2152,6 +2152,42 @@ namespace {
             s_Out.m_Illegal = IsItemIllegal(s_Desc);
             s_Out.m_Holdable = IsItemHoldable(s_Desc);
         }
+        // GetEntityId on the hands reference returns a value that is identical for different
+        // held items (it is not the runtime entity id used by list_items/get_entity). Resolve
+        // the real id by finding the matching ZHM5Item in the scene nearest to the player
+        // (the held item sits at the player's hand, ~0.8 m away).
+        s_Out.m_EntityId = 0;
+        if (Globals::EntityManager && !s_Out.m_ItemId.empty()) {
+            const std::optional<SVector3> s_PlayerPos = TryGetPlayerPosition();
+            if (s_PlayerPos.has_value()) {
+                float s_BestDist = 3.0f;
+                for (const auto& s_Pair : Globals::EntityManager->m_Entities) {
+                    const ZEntityRef& s_WorldRef = s_Pair.second;
+                    if (!s_WorldRef) {
+                        continue;
+                    }
+                    ZHM5Item* s_WorldItem = s_WorldRef.QueryInterface<ZHM5Item>();
+                    if (!s_WorldItem || !s_WorldItem->m_pItemConfigDescriptor) {
+                        continue;
+                    }
+                    if (GuidToString(s_WorldItem->m_pItemConfigDescriptor->m_ItemID) != s_Out.m_ItemId) {
+                        continue;
+                    }
+                    SVector3 s_ItemPos{};
+                    if (!GetEntityPosition(s_WorldRef, s_ItemPos)) {
+                        continue;
+                    }
+                    const float s_Dx = s_ItemPos.x - s_PlayerPos->x;
+                    const float s_Dy = s_ItemPos.y - s_PlayerPos->y;
+                    const float s_Dz = s_ItemPos.z - s_PlayerPos->z;
+                    const float s_Dist = std::sqrt(s_Dx * s_Dx + s_Dy * s_Dy + s_Dz * s_Dz);
+                    if (s_Dist < s_BestDist) {
+                        s_BestDist = s_Dist;
+                        s_Out.m_EntityId = GetEntityId(s_WorldRef);
+                    }
+                }
+            }
+        }
         return s_Out;
     }
 
@@ -3234,6 +3270,8 @@ namespace GameplayTools {
         s_Info.m_HasItem = s_Held.m_HasItem;
         s_Info.m_IsFirearm = s_Held.m_IsFirearm;
         s_Info.m_Illegal = s_Held.m_Illegal;
+        s_Info.m_Holdable = s_Held.m_Holdable;
+        s_Info.m_EntityId = s_Held.m_EntityId;
         s_Info.m_Title = s_Held.m_Title;
         s_Info.m_ItemId = s_Held.m_ItemId;
         return s_Info;
@@ -3353,6 +3391,47 @@ namespace GameplayTools {
             }
         }
         return s_Info;
+    }
+
+    nlohmann::json FindNearestItemWithItemIdJson(const std::string& p_ItemId) {
+        if (!Globals::EntityManager || p_ItemId.empty()) {
+            return nullptr;
+        }
+        const std::optional<SVector3> s_PlayerPos = TryGetPlayerPosition();
+        nlohmann::json s_Best = nullptr;
+        double s_BestDist = (std::numeric_limits<double>::max)();
+        for (const auto& s_Pair : Globals::EntityManager->m_Entities) {
+            const ZEntityRef& s_Ref = s_Pair.second;
+            if (!s_Ref) {
+                continue;
+            }
+            ZHM5Item* s_Item = s_Ref.QueryInterface<ZHM5Item>();
+            if (!s_Item || !s_Item->m_pItemConfigDescriptor) {
+                continue;
+            }
+            if (GuidToString(s_Item->m_pItemConfigDescriptor->m_ItemID) != p_ItemId) {
+                continue;
+            }
+            SVector3 s_Pos{};
+            if (!GetEntityPosition(s_Ref, s_Pos)) {
+                continue;
+            }
+            const double s_Dist = s_PlayerPos.has_value() ? static_cast<double>(Distance3D(s_Pos, *s_PlayerPos)) : 0.0;
+            if (s_Dist >= s_BestDist) {
+                continue;
+            }
+            s_BestDist = s_Dist;
+            s_Best = {
+                { "found", true },
+                { "id", std::to_string(GetEntityId(s_Ref)) },
+                { "title", PrettyItemTitle(ToStd(s_Item->m_pItemConfigDescriptor->m_sTitle)) },
+                { "item_id", p_ItemId },
+                { "position", Vec3Json(s_Pos) },
+                { "distance", s_Dist },
+                { "has_owner", static_cast<bool>(s_Item->m_pOwner) }
+            };
+        }
+        return s_Best;
     }
 
     std::vector<DoorActionInfo> GetDoorActions() {
