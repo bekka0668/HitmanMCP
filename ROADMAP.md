@@ -1,6 +1,6 @@
 # HitmanMCP Roadmap
 
-Working notes for what to add or improve next. Current release: **v0.11.0** (62 tools) - mission-aware stealth (targets, Silent Assassin heuristic, run report, richer area intel) on top of the stable v0.8-v0.10.1 scope.
+Working notes for what to add or improve next. Current release: **v0.11.1** (66 tools) - AI-tester complaint fixes (C-01...C-26), real game HUD Silent Assassin indicator, cached exact-zone maps, overlay-free screenshots, save/menu info, legit playstyle, `follow_actor` / `interact_with_current_prompt` / `throw_item` helpers, detour + stuck-waypoint routing and live area dynamics on top of the v0.11 mission-aware stealth scope.
 
 Focus for the next versions is **reliability and awareness**, not adding more raw tools.
 
@@ -59,16 +59,30 @@ Shipped in 0.11.0 (62 tools):
 - **Richer `get_area_intel`** - `trespass_risk` (live `trespassing_now`, exact/learned source + node counts, status, `hud_status`), `witnesses` (`witness_radius`, nearest living actors, `you_are_in_vision_cone`, `in_guard_cone`, `in_enforcer_cone`, `top_observer`, `exposure_risk`) and `suspicion` (live flags: `hitman_in_vision`, `npc_question`, `npc_exclamation`, `disguise_suspicious`, `disguise_compromised`; per-actor suspicion is not exposed by the SDK, so "who" is approximated by the witness/enforcer list + exposure).
 - **Not done** - the optional **agent journal** (MCP resource) and the real game-side rating / SA violation readout (still heuristic).
 
+## v0.11.1 - "Complaint fixes + throwables" (shipped in 0.11.1)
+
+Shipped in 0.11.1 (66 tools; +`set_playstyle`, `follow_actor`, `interact_with_current_prompt`, `throw_item`):
+- **AI-tester complaints C-01...C-26** (see [`AI_COMPLAINTS.md`](AI_COMPLAINTS.md)): 21 FIXED, 5 PARTIAL (C-05 door traversal, C-10 navigation to object centres, C-15 exact active-menu/save metadata, C-21 real localization string table, C-26 exact HUD prompt focus/animation/door-open state).
+  - C-01/C-02/C-03: pacified NPCs are knockouts not kills; ledger resets every frame on mission load/save load; `searching` alone is only a warning.
+  - C-04: reverse-engineered the game's own HUD Silent Assassin indicator (`ZHUDSilentAssassinOptionController`, vtable RVA `0x1EBEF78`, eligible flag at `+0x58`, background scan). `get_mission_status.rating` now uses it (`rating_source: "game_hud_indicator"`, `game_indicator.eligible`); `get_situation.silent_assassin` exposes it; heuristic stays as fallback while scanning.
+  - C-06/C-07/C-18/C-19: prompt reader filters unusable subactions; walks remember stuck waypoints and route around them; stealth reports add `blocked_node_position`, `plain_path_length`, `detour_distance`, `detour_ratio`, `avoided_trespass_edges`, `avoided_stuck_nodes` + detour warnings.
+  - C-08/C-10/C-14/C-24: `pick_up_item` verifies the focused pickup prompt (`verify_prompt`); `walk_to_xyz stop_when` interaction-aware stop; interaction results carry verification (`verified`, `input_accepted`); `follow_actor` and `interact_with_current_prompt` helpers.
+  - C-09: `set_playstyle {mode: "legit"|"standard"|"cheats"}` blocks cheat tools (`blocked_by_playstyle`).
+  - C-11/C-12/C-13/C-16/C-17/C-22/C-23: timeout diagnostics, pitch nudge after aiming steps, paused-popup message, screenshot resize/crop, overlay-free `screenshot {hide_overlay:true}`, placeholder actor filtering, `list_actions` top-level prompt/description/positions + conditions.
+  - C-15: `get_state` adds `menu`, `playstyle`, `attempt`, and `include_saves:true` (AutoSave*/QuickSave* slots newest-first).
+  - C-20: exact-zone map built with a worker pool, cached on disk in `Retail\mods\HitmanMCP_cache`, prefetched by `set_disguise`.
+  - C-25/C-26: actor motion tracking, `approaching_enforcers`, `estimated_safe_window_seconds`, `safe_to` heuristic flags, `get_situation.player.live` (stance, velocity, dragging body, current job), attention meters, item `in_reach`.
+- **`throw_item`** (new async tool): equips a throwable/explosive from the inventory, holds RMB (throw-aim stance), aims at the optional target, left-clicks to throw, verifies the item left the hand and reports where it landed; optional `detonate:true` triggers a remote-explosive detonator after `detonate_delay_ms` and verifies the detonator was consumed. Refuses firearms (`shoot` is firearms-only). `held_item.id` now resolves to the real scene entity id.
+
 ## Known bugs / AI complaints
 
-Bugs and complaints reported by AI testers are tracked separately in [`AI_COMPLAINTS.md`](AI_COMPLAINTS.md) (`C-01` ... `C-26`, from the astra 6.3 review of v0.11.0).
-First to fix: **C-01** (a subdued/pacified NPC is counted as a kill -> false `silent_assassin_lost`) and **C-02** (mission ledger survives save load / attempts).
+Bugs and complaints reported by AI testers are tracked separately in [`AI_COMPLAINTS.md`](AI_COMPLAINTS.md) (`C-01` ... `C-26`, from the astra 6.3 review of v0.11.0). All items were addressed in v0.11.1 (21 FIXED, 5 PARTIAL - see the file for exact limits); reports from new tester runs can be added there.
 
 ## Next up (v0.12 candidates)
 
-- **Real rating / SA violation RE** - locate the game's rating / violation tracking in memory so `get_mission_status.rating` is exact instead of heuristic.
 - **Agent journal** (optional MCP resource) - remember discovered items, disguises, routes and landmarks across a session.
 - **Prompt focus RE** - exact HUD prompt text (still heuristic; see v0.10.1 notes).
+- **Partial complaint follow-ups** - door open state/traversal (C-05), navigation to object centres (C-10), exact active-menu/save metadata (C-15), real localization string table (C-21), exact HUD prompt focus / animation / door-open state (C-26).
 
 ## Quality / release work (can run alongside)
 
@@ -87,6 +101,6 @@ First to fix: **C-01** (a subdued/pacified NPC is counted as a kill -> false `si
 
 ## Recommended order
 
-1. ~~v0.8~~ (shipped), ~~v0.9 stealth~~ (shipped), ~~v0.10 interaction layer~~ (shipped), ~~v0.10.1 stable ground~~ (shipped), ~~v0.11 mission-aware stealth~~ (shipped).
+1. ~~v0.8~~ (shipped), ~~v0.9 stealth~~ (shipped), ~~v0.10 interaction layer~~ (shipped), ~~v0.10.1 stable ground~~ (shipped), ~~v0.11 mission-aware stealth~~ (shipped), ~~v0.11.1 complaint fixes + throwables~~ (shipped).
 2. Next: quality work that is cheap and visible - in-repo test scenarios, online guard, diagnostics.
 3. Then the v0.12 candidates: real rating/SA violation RE, agent journal, prompt focus RE.

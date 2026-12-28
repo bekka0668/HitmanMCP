@@ -46,7 +46,7 @@ Astra 6.3 headline quotes: "70% playing Hitman, 30% debugging a navigation contr
 | C-25 | feature | Area intel time dimension: approaching enforcers, active observers, `estimated_safe_window_seconds` | — | astra 6.3 | FIXED |
 | C-26 | feature | More live state: current interaction/animation, standing/crouching/blocked, who is detecting you + progress, door open, item in interaction range | — | astra 6.3 | PARTIAL |
 
-## Fix status (dev pass, unreleased)
+## Fix status (dev passes, shipped in v0.11.1)
 
 Verified live on Freeform Training (test_fixes 17/17, test_v010 21/21, test_v09 28/28, test_v08 27/27):
 - **C-01 FIXED** - `ActorLifeStatus()` checks `IsPacified()` before `IsAlive()`; subdue -> `status: "unconscious", dead: false, pacified: true`, `non_target_knockouts: 1`, `non_target_kills: 0`, rating stays clean. `get_actors`/`get_actor` also report `status` and no longer say `dead: true` for unconscious actors. Hiding an unconscious body keeps kills=0.
@@ -66,7 +66,7 @@ Verified live on Freeform Training (test_fixes 17/17, test_v010 21/21, test_v09 
 - **C-24 PARTIAL** - embedded instructions and playbook now point at `aim_at {x,y,z}|{actor_name,part}` and `get_area_intel`, `subdue_actor` legit default, and the rating/ledger details. Dedicated helpers (walk_through_door/follow_actor) still open.
 
 
-### Second dev pass (all remaining complaints, unreleased)
+### Second dev pass (all remaining complaints, shipped in v0.11.1)
 
 Verified live on Freeform Training: tool count 65, SA HUD indicator flips on non-target kill, saves list 32 slots, screenshot hide_overlay visually clean, follow_actor reached Ewan, interact_with_current_prompt pressed F, legit mode blocks kill_actor/subdue teleport, plan_path detour fields, pick_up_item still picks Lockpick with prompt verification, exact map disk cache hit (get_situation 67 ms).
 
