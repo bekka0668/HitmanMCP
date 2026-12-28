@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <iomanip>
@@ -306,24 +307,115 @@ namespace ScreenTools {
         }
         GdiFlush();
 
+        const auto s_ReadIntArg = [&](const char* p_Key, const int p_Default) -> int {
+            if (!p_Arguments.contains(p_Key) || !p_Arguments[p_Key].is_number()) {
+                return p_Default;
+            }
+            return static_cast<int>(p_Arguments[p_Key].get<double>());
+        };
+        // Optional crop rectangle in source capture pixels: crop=[x,y,w,h] or {x,y,width,height}.
+        int s_CropX = 0;
+        int s_CropY = 0;
+        int s_CropW = s_Width;
+        int s_CropH = s_Height;
+        if (p_Arguments.contains("crop") && !p_Arguments["crop"].is_null()) {
+            const nlohmann::json& s_Crop = p_Arguments["crop"];
+            if (s_Crop.is_array() && s_Crop.size() == 4) {
+                s_CropX = s_Crop[0].get<int>();
+                s_CropY = s_Crop[1].get<int>();
+                s_CropW = s_Crop[2].get<int>();
+                s_CropH = s_Crop[3].get<int>();
+            }
+            else if (s_Crop.is_object()) {
+                s_CropX = s_Crop.value("x", 0);
+                s_CropY = s_Crop.value("y", 0);
+                s_CropW = s_Crop.value("width", s_Crop.value("w", s_Width));
+                s_CropH = s_Crop.value("height", s_Crop.value("h", s_Height));
+            }
+            else {
+                throw ToolArgs::Error("Argument 'crop' must be [x, y, width, height] or {x, y, width, height}.");
+            }
+        }
+        else {
+            s_CropX = s_ReadIntArg("crop_x", 0);
+            s_CropY = s_ReadIntArg("crop_y", 0);
+            s_CropW = s_ReadIntArg("crop_w", s_ReadIntArg("crop_width", s_Width));
+            s_CropH = s_ReadIntArg("crop_h", s_ReadIntArg("crop_height", s_Height));
+        }
+        s_CropX = (std::max)(0, (std::min)(s_CropX, s_Width - 1));
+        s_CropY = (std::max)(0, (std::min)(s_CropY, s_Height - 1));
+        s_CropW = (std::max)(1, (std::min)(s_CropW, s_Width - s_CropX));
+        s_CropH = (std::max)(1, (std::min)(s_CropH, s_Height - s_CropY));
+
+        int s_OutW = s_CropW;
+        int s_OutH = s_CropH;
+        int s_ReqW = s_ReadIntArg("width", 0);
+        int s_ReqH = s_ReadIntArg("height", 0);
+        if (s_ReqW > 0 || s_ReqH > 0) {
+            if (s_ReqW > 0 && s_ReqH > 0) {
+                s_OutW = s_ReqW;
+                s_OutH = s_ReqH;
+            }
+            else if (s_ReqW > 0) {
+                s_OutW = s_ReqW;
+                s_OutH = (std::max)(1, static_cast<int>(std::lround(static_cast<double>(s_CropH) * s_ReqW / s_CropW)));
+            }
+            else {
+                s_OutH = s_ReqH;
+                s_OutW = (std::max)(1, static_cast<int>(std::lround(static_cast<double>(s_CropW) * s_ReqH / s_CropH)));
+            }
+            s_OutW = (std::max)(1, (std::min)(s_OutW, 16384));
+            s_OutH = (std::max)(1, (std::min)(s_OutH, 16384));
+        }
+        const bool s_Scaled = s_OutW != s_CropW || s_OutH != s_CropH;
+        const bool s_Cropped = s_CropX != 0 || s_CropY != 0 || s_CropW != s_Width || s_CropH != s_Height;
+
         // Convert the 32bpp BGRA DIB (alpha is usually 0 from BitBlt) to packed
-        // 24bpp BGR so PNG alpha does not make the image transparent.
-        const uint32_t s_Stride = ((static_cast<uint32_t>(s_Width) * 3u) + 3u) & ~3u;
-        std::vector<uint8_t> s_Pixels(static_cast<size_t>(s_Stride) * static_cast<size_t>(s_Height), 0);
+        // 24bpp BGR so PNG alpha does not make the image transparent. Cropping is a
+        // plain sub-rectangle; resizing uses bilinear filtering.
+        const uint32_t s_Stride = ((static_cast<uint32_t>(s_OutW) * 3u) + 3u) & ~3u;
+        std::vector<uint8_t> s_Pixels(static_cast<size_t>(s_Stride) * static_cast<size_t>(s_OutH), 0);
         const auto* s_Source = static_cast<const uint8_t*>(s_Bits);
-        for (int s_Row = 0; s_Row < s_Height; ++s_Row) {
-            const uint8_t* s_SrcRow = s_Source + static_cast<size_t>(s_Row) * static_cast<size_t>(s_Width) * 4;
+        auto s_Sample = [&](const int p_X, const int p_Y, const int p_Channel) -> uint8_t {
+            const int s_X = (std::max)(0, (std::min)(p_X, s_Width - 1));
+            const int s_Y = (std::max)(0, (std::min)(p_Y, s_Height - 1));
+            return s_Source[(static_cast<size_t>(s_Y) * s_Width + s_X) * 4 + p_Channel];
+        };
+        for (int s_Row = 0; s_Row < s_OutH; ++s_Row) {
             uint8_t* s_DstRow = s_Pixels.data() + static_cast<size_t>(s_Row) * s_Stride;
-            for (int s_Col = 0; s_Col < s_Width; ++s_Col) {
-                s_DstRow[s_Col * 3 + 0] = s_SrcRow[s_Col * 4 + 0];
-                s_DstRow[s_Col * 3 + 1] = s_SrcRow[s_Col * 4 + 1];
-                s_DstRow[s_Col * 3 + 2] = s_SrcRow[s_Col * 4 + 2];
+            if (!s_Scaled) {
+                const uint8_t* s_SrcRow = s_Source + (static_cast<size_t>(s_CropY + s_Row) * s_Width + s_CropX) * 4;
+                for (int s_Col = 0; s_Col < s_OutW; ++s_Col) {
+                    s_DstRow[s_Col * 3 + 0] = s_SrcRow[s_Col * 4 + 0];
+                    s_DstRow[s_Col * 3 + 1] = s_SrcRow[s_Col * 4 + 1];
+                    s_DstRow[s_Col * 3 + 2] = s_SrcRow[s_Col * 4 + 2];
+                }
+            }
+            else {
+                const float s_Sy = (static_cast<float>(s_Row) + 0.5f) * static_cast<float>(s_CropH) / static_cast<float>(s_OutH) - 0.5f;
+                const int s_Y0 = static_cast<int>(std::floor(s_Sy));
+                const float s_Fy = s_Sy - static_cast<float>(s_Y0);
+                for (int s_Col = 0; s_Col < s_OutW; ++s_Col) {
+                    const float s_Sx = (static_cast<float>(s_Col) + 0.5f) * static_cast<float>(s_CropW) / static_cast<float>(s_OutW) - 0.5f;
+                    const int s_X0 = static_cast<int>(std::floor(s_Sx));
+                    const float s_Fx = s_Sx - static_cast<float>(s_X0);
+                    for (int s_Channel = 0; s_Channel < 3; ++s_Channel) {
+                        const float s_C00 = s_Sample(s_CropX + s_X0, s_CropY + s_Y0, s_Channel);
+                        const float s_C10 = s_Sample(s_CropX + s_X0 + 1, s_CropY + s_Y0, s_Channel);
+                        const float s_C01 = s_Sample(s_CropX + s_X0, s_CropY + s_Y0 + 1, s_Channel);
+                        const float s_C11 = s_Sample(s_CropX + s_X0 + 1, s_CropY + s_Y0 + 1, s_Channel);
+                        const float s_Top = s_C00 + (s_C10 - s_C00) * s_Fx;
+                        const float s_Bottom = s_C01 + (s_C11 - s_C01) * s_Fx;
+                        const float s_Value = s_Top + (s_Bottom - s_Top) * s_Fy;
+                        s_DstRow[s_Col * 3 + s_Channel] = static_cast<uint8_t>((std::max)(0.0f, (std::min)(255.0f, s_Value + 0.5f)));
+                    }
+                }
             }
         }
 
         std::string s_EncodeError;
         const std::vector<uint8_t> s_Encoded = EncodeImage(
-            s_Pixels, static_cast<uint32_t>(s_Width), static_cast<uint32_t>(s_Height), s_Stride, s_Jpeg, s_Quality, s_EncodeError
+            s_Pixels, static_cast<uint32_t>(s_OutW), static_cast<uint32_t>(s_OutH), s_Stride, s_Jpeg, s_Quality, s_EncodeError
         );
         if (s_Encoded.empty()) {
             throw ToolArgs::Error("Image encoding failed: " + s_EncodeError, "capture_error");
@@ -369,8 +461,12 @@ namespace ScreenTools {
         nlohmann::json s_Payload = {
             { "ok", true },
             { "content_type", s_Jpeg ? "image/jpeg" : "image/png" },
-            { "width", s_Width },
-            { "height", s_Height },
+            { "width", s_OutW },
+            { "height", s_OutH },
+            { "source_width", s_Width },
+            { "source_height", s_Height },
+            { "cropped", s_Cropped },
+            { "scaled", s_Scaled },
             { "size_bytes", s_Encoded.size() },
             { "inline", s_Inline },
             { "saved", !s_SavedPath.empty() },
@@ -379,6 +475,9 @@ namespace ScreenTools {
             { "game_foreground", s_GameForeground },
             { "includes_cursor", s_IncludeCursor }
         };
+        if (s_Cropped) {
+            s_Payload["crop"] = nlohmann::json::array({ s_CropX, s_CropY, s_CropW, s_CropH });
+        }
         if (!s_GameForeground) {
             s_Payload["note"] = "HITMAN was not the foreground window; the image was captured in the background (PrintWindow). If it is black or stale, pass activate=true or call focus_game and retry.";
         }
@@ -408,12 +507,19 @@ namespace ScreenTools {
         return nlohmann::json::parse(R"JSON([
             {
                 "name": "screenshot",
-                "description": "Capture the game's client area and return it as an inline image (MCP image content block, visible to vision-capable clients) plus a saved file. Use this to see menus, the HUD, surroundings, interaction prompts and whether input injection worked. By default saves PNG under Retail\\mods\\screenshots\\ and embeds the image. Relative 'path' values resolve against the HITMAN 3 folder. If HITMAN is not the foreground window it does not steal focus: it falls back to a background window capture (PrintWindow) of the game client area. If that image is black or stale, pass activate=true (or call focus_game) and retry. The result includes game_foreground and the capture mode so you can tell.",
+                "description": "Capture the game's client area and return it as an inline image (MCP image content block, visible to vision-capable clients) plus a saved file. Use this to see menus, the HUD, surroundings, interaction prompts and whether input injection worked. By default saves PNG under Retail\\mods\\screenshots\\ and embeds the image. Relative 'path' values resolve against the HITMAN 3 folder. If HITMAN is not the foreground window it does not steal focus: it falls back to a background window capture (PrintWindow) of the game client area. If that image is black or stale, pass activate=true (or call focus_game) and retry. The result includes game_foreground and the capture mode so you can tell. Optional 'width'/'height' resize the image (bilinear, aspect kept when one is omitted) and 'crop' selects a [x,y,width,height] source sub-rectangle, so small inline previews are cheap (e.g. format=jpeg, width=960, quality=70).",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "format": { "type": "string", "enum": [ "png", "jpeg" ], "description": "Image format. Default png (lossless, larger); jpeg for smaller inline images." },
                         "quality": { "type": "integer", "minimum": 1, "maximum": 100, "description": "JPEG quality. Default 85." },
+                        "width": { "type": "integer", "minimum": 1, "maximum": 16384, "description": "Resize the captured image to this output width in pixels (height keeps aspect if omitted). Useful for small inline previews, e.g. width=960." },
+                        "height": { "type": "integer", "minimum": 1, "maximum": 16384, "description": "Resize the captured image to this output height in pixels (width keeps aspect if omitted)." },
+                        "crop": { "type": "array", "items": { "type": "integer" }, "minItems": 4, "maxItems": 4, "description": "Crop rectangle [x, y, width, height] in source capture pixels before resizing (also accepts {x, y, width, height})." },
+                        "crop_x": { "type": "integer", "minimum": 0, "description": "Crop rectangle X in source pixels (alternative to crop)." },
+                        "crop_y": { "type": "integer", "minimum": 0, "description": "Crop rectangle Y in source pixels (alternative to crop)." },
+                        "crop_w": { "type": "integer", "minimum": 1, "description": "Crop rectangle width in source pixels (alternative to crop)." },
+                        "crop_h": { "type": "integer", "minimum": 1, "description": "Crop rectangle height in source pixels (alternative to crop)." },
                         "inline": { "type": "boolean", "description": "Include the image in the MCP response. Default true." },
                         "save": { "type": "boolean", "description": "Save the image to disk. Default true." },
                         "path": { "type": "string", "description": "Optional output path (absolute, or relative to the HITMAN 3 folder). Extension is appended if missing." },

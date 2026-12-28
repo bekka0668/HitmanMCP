@@ -65,6 +65,46 @@ namespace {
         return p_Value;
     }
 
+    // Some item titles are raw localization keys such as
+    // "1374a658-91d2-4abd-b339-28c7835467e8_poisonable_redwineglass_title" (the localized
+    // string table is not exposed to mods). Turn those into a readable fallback label.
+    std::string PrettyItemTitle(const std::string& p_Raw) {
+        if (p_Raw.empty() || p_Raw.find(' ') != std::string::npos || p_Raw.find('_') == std::string::npos) {
+            return p_Raw;
+        }
+        std::string s = p_Raw;
+        const bool s_HasTitleSuffix = s.size() > 6 && s.compare(s.size() - 6, 6, "_title") == 0;
+        const bool s_HasUuidPrefix = s.size() > 37 && s[8] == '-' && s[13] == '-' && s[18] == '-' && s[23] == '-' && s[36] == '_';
+        if (!s_HasTitleSuffix && !s_HasUuidPrefix) {
+            return p_Raw;
+        }
+        for (const char* s_Suffix : { "_description", "_desc", "_title" }) {
+            const size_t s_Len = std::strlen(s_Suffix);
+            if (s.size() > s_Len && s.compare(s.size() - s_Len, s_Len, s_Suffix) == 0) {
+                s.erase(s.size() - s_Len);
+            }
+        }
+        if (s.size() > 37 && s[8] == '-' && s[13] == '-' && s[18] == '-' && s[23] == '-' && s[36] == '_') {
+            s.erase(0, 37);
+        }
+        std::string s_Out;
+        s_Out.reserve(s.size());
+        bool s_Capitalize = true;
+        for (const char s_Char : s) {
+            if (s_Char == '_' || s_Char == '-' || s_Char == '.') {
+                if (!s_Out.empty() && s_Out.back() != ' ') {
+                    s_Out.push_back(' ');
+                }
+                s_Capitalize = true;
+            }
+            else {
+                s_Out.push_back(s_Capitalize ? static_cast<char>(std::toupper(static_cast<unsigned char>(s_Char))) : s_Char);
+                s_Capitalize = false;
+            }
+        }
+        return s_Out.empty() ? p_Raw : s_Out;
+    }
+
     std::string GuidToString(const ZGuid& p_Guid) {
         if (p_Guid.IsEmpty()) {
             return {};
@@ -114,6 +154,39 @@ namespace {
             s_Name = ToStd(p_Actor->m_sActorName);
         }
         return s_Name;
+    }
+
+    // ZActor::IsAlive() returns false for unconscious (pacified) actors as well, and IsDead()
+    // is true while IsPacified() is true on HITMAN 3 3.300.1.0. Always test IsPacified() first:
+    // 0 = alive, 1 = unconscious/pacified (knockout, NOT a kill), 2 = dead.
+    int ActorLifeStatus(ZActor* p_Actor) {
+        if (!p_Actor) {
+            return 2;
+        }
+        if (p_Actor->IsPacified()) {
+            return 1;
+        }
+        return p_Actor->IsAlive() ? 0 : 2;
+    }
+
+    bool IsPlaceholderActor(ZActor* p_Actor) {
+        if (!p_Actor) {
+            return true;
+        }
+        const std::string s_Name = ToLower(GetActorNameString(p_Actor));
+        if (s_Name == "john doe" || s_Name == "jane doe") {
+            return true;
+        }
+        if (p_Actor->m_rOutfit.m_pInterfaceRef) {
+            const std::string s_Common = ToLower(ToStd(p_Actor->m_rOutfit.m_pInterfaceRef->m_sCommonName));
+            const std::string s_Title = ToLower(ToStd(p_Actor->m_rOutfit.m_pInterfaceRef->m_sTitle));
+            const bool s_PlaceholderOutfit = s_Common.find("fix me") != std::string::npos || s_Common.find("noname") != std::string::npos ||
+                s_Title.find("fix me") != std::string::npos || s_Title.find("noname") != std::string::npos;
+            if (s_PlaceholderOutfit && (s_Name == "john doe" || s_Name == "jane doe" || s_Name.empty())) {
+                return true;
+            }
+        }
+        return false;
     }
 
     uint64_t GetActorEntityId(ZActor* p_Actor) {
@@ -167,12 +240,14 @@ namespace {
     }
 
     nlohmann::json ActorStateJson(ZActor* p_Actor) {
+        const int s_Life = ActorLifeStatus(p_Actor);
         nlohmann::json s_State = {
             { "id", std::to_string(GetActorEntityId(p_Actor)) },
             { "name", GetActorNameString(p_Actor) },
-            { "alive", p_Actor->IsAlive() },
-            { "dead", p_Actor->IsDead() },
-            { "pacified", p_Actor->IsPacified() },
+            { "status", s_Life == 1 ? "unconscious" : (s_Life == 2 ? "dead" : "alive") },
+            { "alive", s_Life == 0 },
+            { "dead", s_Life == 2 },
+            { "pacified", s_Life == 1 },
             { "hp", p_Actor->m_fCurrentHitPoints },
             { "is_target", static_cast<bool>(p_Actor->m_bContractTarget) }
         };
@@ -626,7 +701,7 @@ namespace {
         }
         for (const auto& s_Entry : Globals::ActorManager->m_activatedActors) {
             ZActor* s_Actor = s_Entry.m_pInterfaceRef;
-            if (!s_Actor) {
+            if (!s_Actor || IsPlaceholderActor(s_Actor)) {
                 continue;
             }
             NearbyActor s_Info;
@@ -687,7 +762,9 @@ namespace {
     // and the Silent Assassin heuristic; the game's own rating readout is not read.
     struct MissionLedger {
         bool m_Active = false;
+        uint64_t m_AttemptId = 0;
         uint64_t m_StartedAt = 0;
+        std::string m_ResetReason = "start";
         std::string m_Resource;
         uint64_t m_SceneRef = 0; // ISceneEntity pointer: changes when the scene is reloaded
         uint64_t m_GridId = 0;   // reasoning-grid address: changes when the scene is reloaded
@@ -711,9 +788,31 @@ namespace {
         uint64_t m_Observations = 0;
     };
     MissionLedger g_Mission;
+    uint64_t g_MissionAttemptCounter = 0;
+    std::string g_PendingResetReason = "start";
 
-    void ResetMissionLedger() {
+    void ResetMissionLedger(const std::string& p_Reason) {
+        const uint64_t s_AttemptId = ++g_MissionAttemptCounter;
         g_Mission = MissionLedger{};
+        g_Mission.m_AttemptId = s_AttemptId;
+        g_Mission.m_ResetReason = p_Reason;
+    }
+
+    // Frame watcher: remember that a loading screen / scene unload happened even if no MCP
+    // tool was called during it (save load, autosave load, mission restart, exit to menu).
+    // The next observation starts a fresh ledger (attempt id increments).
+    void TickMissionTracker() {
+        if (!g_Mission.m_Active) {
+            return;
+        }
+        bool sPlaying = false;
+        if (Globals::Hitman5Module && Globals::Hitman5Module->m_pEntitySceneContext) {
+            sPlaying = Globals::Hitman5Module->m_pEntitySceneContext->m_LoadingStage == ESceneLoadingStage::eLoading_ScenePlaying;
+        }
+        if (!sPlaying) {
+            g_Mission.m_Active = false;
+            g_PendingResetReason = "scene_reloaded_or_loading_screen";
+        }
     }
 
     std::string CurrentSceneResourceString() {
@@ -741,7 +840,20 @@ namespace {
             ((s_SceneRef != 0 && g_Mission.m_SceneRef != 0 && s_SceneRef != g_Mission.m_SceneRef) ||
              (s_GridId != 0 && g_Mission.m_GridId != 0 && s_GridId != g_Mission.m_GridId));
         if (!g_Mission.m_Active || g_Mission.m_Resource != s_Resource || s_Reloaded) {
-            ResetMissionLedger();
+            const bool sWasActive = g_Mission.m_Active;
+            const bool sResourceChanged = sWasActive && g_Mission.m_Resource != s_Resource;
+            std::string s_Reason = "start";
+            if (sResourceChanged) {
+                s_Reason = "mission_changed";
+            }
+            else if (s_Reloaded) {
+                s_Reason = "scene_object_or_grid_changed";
+            }
+            else if (!g_PendingResetReason.empty()) {
+                s_Reason = g_PendingResetReason;
+            }
+            ResetMissionLedger(s_Reason);
+            g_PendingResetReason = "start";
             g_Mission.m_Active = true;
             g_Mission.m_Resource = s_Resource;
             g_Mission.m_StartedAt = GetTickCount64();
@@ -755,7 +867,7 @@ namespace {
         ++g_Mission.m_Observations;
         for (const NearbyActor& s_A : p_Actors) {
             const std::string s_Id = std::to_string(GetActorEntityId(s_A.m_Actor));
-            const int s_Status = !s_A.m_Alive ? 2 : (s_A.m_Actor->IsPacified() ? 1 : 0);
+            const int s_Status = ActorLifeStatus(s_A.m_Actor);
             g_Mission.m_Names[s_Id] = s_A.m_Name;
             // m_bContractTarget is cleared when the target dies, so remember it once seen.
             const bool s_IsTarget = s_A.m_IsTarget || g_Mission.m_ActorIsTarget[s_Id];
@@ -768,10 +880,11 @@ namespace {
                 continue;
             }
             const int s_Prev = s_It->second;
-            if (s_Prev == 2 && s_Status == 0 && p_AllowRestart) {
-                // An actor we saw dead is alive again -> the mission was restarted/reloaded
-                // (the scene identity may be reused). Start a fresh ledger and re-baseline.
-                ResetMissionLedger();
+            if (s_Prev != 0 && s_Status == 0 && p_AllowRestart) {
+                // An actor we saw dead/pacified is alive again -> the mission was restarted or
+                // a save was loaded (the scene identity may be reused). Start a fresh ledger.
+                ResetMissionLedger("actor_alive_again_load_or_restart");
+                g_PendingResetReason = "start";
                 g_Mission.m_Active = true;
                 g_Mission.m_Resource = s_Resource;
                 g_Mission.m_StartedAt = GetTickCount64();
@@ -1188,7 +1301,7 @@ namespace {
         if (!InputTools::EnsureForeground(true)) {
             throw ToolArgs::Error("The HITMAN window is not in the foreground, so the subdue input cannot be injected. Call focus_game to bring the game to the front (if that is okay for the user), focus the game window yourself, or set steal_focus = true in hitmanmcp.ini.");
         }
-        const bool s_Teleport = ToolArgs::Bool(p_Args, "teleport", false, true);
+        const bool s_Teleport = ToolArgs::Bool(p_Args, "teleport", false, false);
         const double s_Distance = ToolArgs::Number(p_Args, "distance", false, 0.85);
         const int64_t s_HoldMs = ToolArgs::ClampedInt(p_Args, "hold_ms", 100, 30, 5000);
         const int64_t s_DelayMs = ToolArgs::ClampedInt(p_Args, "delay_ms", 500, 0, 5000);
@@ -1260,7 +1373,7 @@ namespace {
             { "teleport", s_TeleportInfo },
             { "actor_before", ActorStateJson(s_Actor) },
             { "analysis", s_Analysis },
-            { "note", "Subdue plays out asynchronously: Q is tapped 'taps' times (default 18) every tap_interval_ms (first tap delayed by delay_ms after a teleport so the SUBDUE prompt appears) because finishing a chokehold needs repeated Q presses. Wait a few seconds (total ~ taps*interval + 1.5s), then call get_actor to confirm 'pacified'. If analysis.isolated is false there are witnesses nearby and the knockout will likely be noticed. If a popup interrupts the animation, press enter and call subdue_actor again (or call it with teleport=false to just tap Q where you stand)." }
+            { "note", "Subdue plays out asynchronously: Q is tapped 'taps' times (default 18) every tap_interval_ms (first tap delayed by delay_ms after a teleport so the SUBDUE prompt appears) because finishing a chokehold needs repeated Q presses. Wait a few seconds (total ~ taps*interval + 1.5s), then call get_actor to confirm 'pacified'. If analysis.isolated is false there are witnesses nearby and the knockout will likely be noticed. If a popup interrupts the animation, press enter and call subdue_actor again. Pass teleport=true only if the user allowed cheats (it jumps behind the NPC)." }
         };
     }
 
@@ -1306,7 +1419,7 @@ namespace {
                 continue;
             }
             ++s_TotalItems;
-            std::string s_Title;
+            std::string s_TitleRaw;
             std::string s_ItemId;
             bool s_Illegal = false;
             bool s_Holdable = false;
@@ -1314,13 +1427,14 @@ namespace {
             // (e.g. Fiber Wire), which must NOT be treated as firearms.
             const bool s_Firearm = s_Ref.QueryInterface<IFirearm>() != nullptr;
             if (const ZItemConfigDescriptor* s_Desc = s_Item->m_pItemConfigDescriptor) {
-                s_Title = ToStd(s_Desc->m_sTitle);
+                s_TitleRaw = ToStd(s_Desc->m_sTitle);
                 s_ItemId = GuidToString(s_Desc->m_ItemID);
                 s_Illegal = IsItemIllegal(s_Desc);
                 s_Holdable = IsItemHoldable(s_Desc);
             }
+            const std::string s_Title = PrettyItemTitle(s_TitleRaw);
             if (!s_Query.empty()) {
-                const std::string s_Haystack = ToLower(s_Title + "\n" + s_ItemId);
+                const std::string s_Haystack = ToLower(s_Title + "\n" + s_TitleRaw + "\n" + s_ItemId);
                 if (s_Haystack.find(s_Query) == std::string::npos) {
                     continue;
                 }
@@ -1347,6 +1461,9 @@ namespace {
                 { "holdable", s_Holdable },
                 { "firearm", s_Firearm }
             };
+            if (s_Title != s_TitleRaw) {
+                s_Json["title_raw"] = s_TitleRaw;
+            }
             if (s_HasPosition) {
                 s_Json["position"] = Vec3Json(s_Position);
             }
@@ -1499,12 +1616,22 @@ namespace {
             const size_t s_SubCount = static_cast<size_t>(s_Action->m_aSubactions.size());
             nlohmann::json s_Subs = nlohmann::json::array();
             std::string s_PromptHaystack;
+            SVector3 s_FallbackPos{};
+            bool s_HasFallbackPos = false;
             for (size_t j = 0; j < s_SubCount; ++j) {
                 const ZSubaction* s_Sub = s_Action->m_aSubactions[j].m_pInterfaceRef;
                 if (!s_Sub) {
                     continue;
                 }
                 s_PromptHaystack += "\n" + ToStd(s_Sub->m_sPromptText) + "\n" + ToStd(s_Sub->m_sPromptDescriptionText);
+                if (!s_HasFallbackPos) {
+                    if (s_Sub->m_rContextLocation.m_entityRef && GetEntityPosition(s_Sub->m_rContextLocation.m_entityRef, s_FallbackPos)) {
+                        s_HasFallbackPos = true;
+                    }
+                    else if (s_Sub->m_Object && GetEntityPosition(s_Sub->m_Object, s_FallbackPos)) {
+                        s_HasFallbackPos = true;
+                    }
+                }
                 if (s_IncludeSubactions) {
                     s_Subs.push_back(SubactionJson(s_Sub));
                 }
@@ -1519,6 +1646,13 @@ namespace {
             bool s_HasPosition = false;
             if (s_Action->m_Object) {
                 s_HasPosition = GetEntityPosition(s_Action->m_Object, s_Position);
+            }
+            if (!s_HasPosition && s_Action->m_3dPromptPosition.m_entityRef) {
+                s_HasPosition = GetEntityPosition(s_Action->m_3dPromptPosition.m_entityRef, s_Position);
+            }
+            if (!s_HasPosition && s_HasFallbackPos) {
+                s_Position = s_FallbackPos;
+                s_HasPosition = true;
             }
             double s_Distance = (std::numeric_limits<double>::max)();
             if (s_HasPosition && s_PlayerPos.has_value()) {
@@ -2280,14 +2414,15 @@ namespace {
                 if (s_Distance > s_Radius) {
                     continue;
                 }
-                std::string s_Title;
+                std::string s_TitleRaw;
                 std::string s_ItemId;
                 bool s_Illegal = false;
                 if (const ZItemConfigDescriptor* s_Desc = s_Item->m_pItemConfigDescriptor) {
-                    s_Title = ToStd(s_Desc->m_sTitle);
+                    s_TitleRaw = ToStd(s_Desc->m_sTitle);
                     s_ItemId = GuidToString(s_Desc->m_ItemID);
                     s_Illegal = IsItemIllegal(s_Desc);
                 }
+                const std::string s_Title = PrettyItemTitle(s_TitleRaw);
                 s_Items.push_back({ s_Distance, {
                     { "id", std::to_string(GetEntityId(s_Ref)) },
                     { "title", s_Title },
@@ -2460,11 +2595,18 @@ namespace {
         if (g_Mission.m_BodyFoundSeen || s_SawHud({ 16 })) {
             s_Violations.push_back("body_found");
         }
-        if (g_Mission.m_SearchingSeen || g_Mission.m_HuntedSeen || g_Mission.m_CombatSeen || s_SawHud({ 7, 8, 9, 10, 11, 13 })) {
+        // "Searching" alone (HUD state 13 or AI status searching) is ambiguous: guards/NPCs
+        // investigating something does not by itself void Silent Assassin, so it is only a
+        // warning. Hard alarm/combat evidence (hunted / combat / guards alerted / arresting /
+        // engaging / hostile) is still a violation.
+        if (g_Mission.m_HuntedSeen || g_Mission.m_CombatSeen || s_SawHud({ 7, 8, 9, 10, 11 })) {
             s_Violations.push_back("alarms_or_combat");
         }
         if (g_Mission.m_CompromisedSeen || g_Mission.m_TrespassingSpottedSeen || g_Mission.m_HuntedSeen || s_SawHud({ 1, 12 })) {
             s_Violations.push_back("spotted_or_compromised");
+        }
+        if (g_Mission.m_SearchingSeen || s_SawHud({ 4, 6, 13 })) {
+            s_Warnings.push_back("searching_or_investigating_seen");
         }
         if (s_SawHud({ 17, 18, 19, 20, 21 })) {
             s_Warnings.push_back("noise_or_crime_noticed");
@@ -2488,7 +2630,7 @@ namespace {
             { "silent_assassin_possible", s_Violations.empty() },
             { "violations", s_Violations },
             { "warnings", s_Warnings },
-            { "note", "Heuristic from the alerts/casualties observed by the mod during this mission (get_situation / get_area_intel / get_mission_status calls). The game's own rating / SA violation readout is not read on this build; finish the mission and read the results screen (or a screenshot) for the official rating." }
+            { "note", "Heuristic from the alerts/casualties observed by the mod during this mission attempt (get_situation / get_area_intel / get_mission_status calls). A knockout (pacified/unconscious) is not a kill; 'searching' alone is only a warning. The game's own rating / SA violation readout is not read on this build; finish the mission and read the results screen (or a screenshot) for the official rating." }
         };
     }
 
@@ -2500,6 +2642,8 @@ namespace {
         const uint64_t s_Now = GetTickCount64();
         const uint64_t s_Elapsed = g_Mission.m_Active && s_Now >= g_Mission.m_StartedAt ? s_Now - g_Mission.m_StartedAt : 0;
         return {
+            { "attempt_id", g_Mission.m_AttemptId },
+            { "ledger_reset_reason", g_Mission.m_ResetReason },
             { "elapsed_ms", s_Elapsed },
             { "scene_resource", g_Mission.m_Resource },
             { "observations", g_Mission.m_Observations },
@@ -2562,8 +2706,10 @@ namespace {
                 continue;
             }
             s_TargetsListed.insert(s_Id);
-            const bool s_DeadNow = !s_A.m_Alive;
-            const bool s_PacifiedNow = s_A.m_Alive && s_A.m_Actor->IsPacified();
+            const int s_Life = ActorLifeStatus(s_A.m_Actor);
+            const bool s_PacifiedNow = s_Life == 1;
+            const bool s_DeadNow = s_Life == 2;
+            const bool s_AliveNow = s_Life == 0;
             if (s_DeadNow) {
                 ++s_Dead;
             }
@@ -2577,7 +2723,7 @@ namespace {
                 { "id", s_Id },
                 { "name", s_A.m_Name },
                 { "status", s_DeadNow ? "dead" : (s_PacifiedNow ? "unconscious" : "alive") },
-                { "alive", s_A.m_Alive && !s_PacifiedNow },
+                { "alive", s_AliveNow },
                 { "unconscious", s_PacifiedNow },
                 { "dead", s_DeadNow },
                 { "outfit", s_A.m_OutfitTitle }
@@ -2743,19 +2889,20 @@ namespace GameplayTools {
             if (!p_IncludeOwned && s_Owned) {
                 continue;
             }
-            std::string s_Title;
+            std::string s_TitleRaw;
             std::string s_ItemId;
             if (const ZItemConfigDescriptor* s_Desc = s_Item->m_pItemConfigDescriptor) {
-                s_Title = ToStd(s_Desc->m_sTitle);
+                s_TitleRaw = ToStd(s_Desc->m_sTitle);
                 s_ItemId = GuidToString(s_Desc->m_ItemID);
             }
+            const std::string s_Title = PrettyItemTitle(s_TitleRaw);
             if (!p_ItemId.empty()) {
                 if (std::to_string(s_Id) != p_ItemId) {
                     continue;
                 }
             }
             else if (!s_QueryLower.empty()) {
-                if (ToLower(s_Title + "\n" + s_ItemId).find(s_QueryLower) == std::string::npos) {
+                if (ToLower(s_Title + "\n" + s_TitleRaw + "\n" + s_ItemId).find(s_QueryLower) == std::string::npos) {
                     continue;
                 }
             }
@@ -2954,6 +3101,12 @@ namespace GameplayTools {
             }
             Candidate s_C;
             s_C.m_Score = p_Dist + s_Angle / 45.0 + (s_InFront ? 0.0 : 6.0);
+            {
+                const std::string s_PromptLower = ToLower(p_Prompt);
+                if (s_PromptLower.find("unlock") != std::string::npos) {
+                    s_C.m_Score += 1.5; // prefer Open/Close prompts over a stale Unlock at the same door
+                }
+            }
             s_C.m_Order = s_Order++;
             s_C.m_Json = std::move(s_Json);
             s_Candidates.push_back(std::move(s_C));
@@ -2970,6 +3123,21 @@ namespace GameplayTools {
                 const std::string s_ActionName = ToStd(s_Action->m_sActionName);
                 SVector3 s_ActionPos{};
                 const bool s_HasActionPos = s_Action->m_Object && GetEntityPosition(s_Action->m_Object, s_ActionPos);
+                // If this action also exposes an Open/Close subaction, the door is not locked:
+                // an "Unlock" subaction listed alongside it is stale/inactive (HUD shows E OPEN),
+                // so do not report it as locked.
+                bool s_ActionHasOpenOrClose = false;
+                for (size_t j = 0; j < static_cast<size_t>(s_Action->m_aSubactions.size()); ++j) {
+                    const ZSubaction* s_Sub = s_Action->m_aSubactions[j].m_pInterfaceRef;
+                    if (!s_Sub) {
+                        continue;
+                    }
+                    const std::string s_OtherPrompt = ToLower(ToStd(s_Sub->m_sPromptText));
+                    if (s_OtherPrompt == "open" || s_OtherPrompt == "close") {
+                        s_ActionHasOpenOrClose = true;
+                        break;
+                    }
+                }
                 for (size_t j = 0; j < static_cast<size_t>(s_Action->m_aSubactions.size()); ++j) {
                     const ZSubaction* s_Sub = s_Action->m_aSubactions[j].m_pInterfaceRef;
                     if (!s_Sub) {
@@ -2982,6 +3150,9 @@ namespace GameplayTools {
                     const std::string s_PromptLower = ToLower(s_Prompt);
                     if (s_PromptLower == "leave" || s_PromptLower == "close") {
                         continue; // exit-closet / close-door prompts are only relevant when already inside/at an open door
+                    }
+                    if (s_PromptLower.find("unlock") != std::string::npos && s_ActionHasOpenOrClose) {
+                        continue;
                     }
                     SVector3 s_Pos{};
                     bool s_HasPos = false;
@@ -3050,14 +3221,15 @@ namespace GameplayTools {
                 if (s_Dist > p_MaxDistance) {
                     continue;
                 }
-                std::string s_Title;
+                std::string s_TitleRaw;
                 std::string s_ItemId;
                 bool s_Illegal = false;
                 if (const ZItemConfigDescriptor* s_Desc = s_Item->m_pItemConfigDescriptor) {
-                    s_Title = ToStd(s_Desc->m_sTitle);
+                    s_TitleRaw = ToStd(s_Desc->m_sTitle);
                     s_ItemId = GuidToString(s_Desc->m_ItemID);
                     s_Illegal = IsItemIllegal(s_Desc);
                 }
+                const std::string s_Title = PrettyItemTitle(s_TitleRaw);
                 nlohmann::json s_Json = {
                     { "kind", "item" },
                     { "id", std::to_string(GetEntityId(s_Ref)) },
@@ -3175,6 +3347,7 @@ namespace GameplayTools {
     }
 
     void Tick(const uint64_t p_NowMs) {
+        TickMissionTracker();
         if (g_SubduePending) {
             if (p_NowMs >= g_SubdueNextTapAtMs) {
                 if (g_SubdueTapsRemaining > 0) {
@@ -3238,6 +3411,7 @@ namespace GameplayTools {
     void Shutdown() {
         g_SubduePending = false;
         g_Mission = MissionLedger{};
+        g_PendingResetReason = "start";
     }
 
     bool TryCall(const std::string& p_Name, const nlohmann::json& p_Arguments, nlohmann::json& p_Result) {
@@ -3330,7 +3504,7 @@ namespace GameplayTools {
             },
             {
                 "name": "subdue_actor",
-                "description": "Perform the game's own non-lethal subdue (knockout) on an NPC through input: by default the player is first teleported directly behind the NPC (at 'distance', facing their back, keeping the actor's orientation), then Q is MASHED 'taps' times (default 18, every tap_interval_ms; the first press grabs the NPC and further presses finish the knockout - a single Q press only starts the chokehold). This call returns immediately and the taps are paced from the frame tick; the subdue animation plays asynchronously, so wait a few seconds and call get_actor to confirm 'pacified': true. Every call (or dry_run=true, which moves nothing and presses nothing) reports 'analysis': whether the target is isolated, nearest other actor/guard distance and the list of living witnesses within 'witness_radius' (default 8 m) - if isolated is false the knockout will likely be noticed. If the NPC is alerted or a tutorial/help popup interrupts the animation, press enter (or move into position yourself with teleport=false) and call subdue_actor again. NOTE: teleport=true moves the player, which some playstyles disallow; use walk_to_xyz to reach the NPC and teleport=false to stay clean. ZActor_KillActor's eDE_Subdue event is lethal, so this input-driven path is the way to knock NPCs out without killing them.",
+                "description": "Perform the game's own non-lethal subdue (knockout) on an NPC through input. LEGIT BY DEFAULT: it does not move the player - walk/stand close behind the NPC with walk_to_xyz first, then it MASHES Q 'taps' times (default 18, every tap_interval_ms; the first press grabs the NPC and further presses finish the knockout - a single Q press only starts the chokehold). Pass teleport=true (explicit cheat, never for a legit/no-cheat run) to be teleported directly behind the NPC first. This call returns immediately and the taps are paced from the frame tick; the subdue animation plays asynchronously, so wait a few seconds and call get_actor / get_mission_status to confirm 'pacified'/'unconscious': true (a knockout is NOT a kill). Every call (or dry_run=true, which moves nothing and presses nothing) reports 'analysis': whether the target is isolated, nearest other actor/guard distance and the list of living witnesses within 'witness_radius' (default 8 m) - if isolated is false the knockout will likely be noticed. If the NPC is alerted or a tutorial/help popup interrupts the animation, press enter and call subdue_actor again. ZActor_KillActor's eDE_Subdue event is lethal, so this input-driven path is the way to knock NPCs out without killing them.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -3340,7 +3514,7 @@ namespace GameplayTools {
                         "name": { "type": "string" },
                         "dry_run": { "type": "boolean", "description": "Only analyze the target/witnesses; do not move or press Q. Default false." },
                         "witness_radius": { "type": "number", "minimum": 1, "maximum": 50, "description": "Radius for counting witnesses around the target. Default 8 m." },
-                        "teleport": { "type": "boolean", "description": "Teleport directly behind the NPC before pressing Q. Default true. Set false to walk up yourself and just tap Q." },
+                        "teleport": { "type": "boolean", "description": "CHEAT: teleport directly behind the NPC before pressing Q. Default false (the player must already stand within ~1.2 m behind the NPC)." },
                         "distance": { "type": "number", "minimum": 0.3, "maximum": 2.0, "description": "Distance behind the NPC in metres. Default 0.85." },
                         "hold_ms": { "type": "integer", "minimum": 30, "maximum": 5000, "description": "How long each Q tap is held. Default 100." },
                         "taps": { "type": "integer", "minimum": 1, "maximum": 80, "description": "How many times to tap Q. Finishing a subdue needs repeated Q presses (first grabs, more knock out). Default 18." },

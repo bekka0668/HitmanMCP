@@ -588,10 +588,16 @@ namespace {
             }
         }
 
+        // IsAlive()/IsDead() are both "not alive" for pacified actors on 3.300.1.0: check
+        // IsPacified() first so knockouts are not reported as deaths.
+        const bool s_Pacified = p_Actor->IsPacified();
+        const bool s_Alive = !s_Pacified && p_Actor->IsAlive();
+        const bool s_Dead = !s_Pacified && !s_Alive;
         s_Result["hp"] = p_Actor->m_fCurrentHitPoints;
-        s_Result["alive"] = static_cast<bool>(p_Actor->m_bAlive);
-        s_Result["dead"] = p_Actor->IsDead();
-        s_Result["pacified"] = p_Actor->IsPacified();
+        s_Result["status"] = s_Pacified ? "unconscious" : (s_Dead ? "dead" : "alive");
+        s_Result["alive"] = s_Alive;
+        s_Result["dead"] = s_Dead;
+        s_Result["pacified"] = s_Pacified;
         s_Result["enabled"] = static_cast<bool>(p_Actor->m_bEnabled);
         s_Result["activated"] = static_cast<bool>(p_Actor->m_bActorActivated);
         s_Result["is_target"] = static_cast<bool>(p_Actor->m_bContractTarget);
@@ -781,8 +787,29 @@ namespace {
         };
     }
 
+    bool IsPlaceholderActor(ZActor* p_Actor) {
+        if (!p_Actor) {
+            return true;
+        }
+        const std::string s_Name = ToLower(GetActorNameString(p_Actor));
+        if (s_Name == "john doe" || s_Name == "jane doe") {
+            return true;
+        }
+        if (p_Actor->m_rOutfit.m_pInterfaceRef) {
+            const std::string s_Common = ToLower(ToStd(p_Actor->m_rOutfit.m_pInterfaceRef->m_sCommonName));
+            const std::string s_Title = ToLower(ToStd(p_Actor->m_rOutfit.m_pInterfaceRef->m_sTitle));
+            const bool s_PlaceholderOutfit = s_Common.find("fix me") != std::string::npos || s_Common.find("noname") != std::string::npos ||
+                s_Title.find("fix me") != std::string::npos || s_Title.find("noname") != std::string::npos;
+            if (s_PlaceholderOutfit && (s_Name == "john doe" || s_Name == "jane doe" || s_Name.empty())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     nlohmann::json ToolGetActors(const nlohmann::json& p_Args) {
         const bool s_IncludeDead = GetBool(p_Args, "include_dead", false, true);
+        const bool s_IncludePlaceholders = GetBool(p_Args, "include_placeholders", false, false);
         int64_t s_Limit = GetInteger(p_Args, "limit", false, 100);
         if (s_Limit < 1 || s_Limit > 500) {
             throw ToolError("Argument 'limit' must be between 1 and 500.");
@@ -806,6 +833,9 @@ namespace {
                     continue;
                 }
                 if (!s_IncludeDead && !static_cast<bool>(s_Actor->m_bAlive)) {
+                    continue;
+                }
+                if (!s_IncludePlaceholders && IsPlaceholderActor(s_Actor)) {
                     continue;
                 }
 
@@ -1081,11 +1111,12 @@ namespace GameTools {
             },
             {
                 "name": "get_actors",
-                "description": "List active NPC actors in the current scene, sorted by distance to the player when a player exists. Returns runtime entity id, runtime actor id, name, position/rotation, distance to the player, hit points, alive/enabled/target/named/crowd flags, is_enforcer / sees_through_disguise (true when the actor can see through your CURRENT disguise), is_potential_enforcer, is_dynamic_enforcer, and outfit. Use 'limit', 'max_distance' (meters) and 'include_dead' to filter.",
+                "description": "List active NPC actors in the current scene, sorted by distance to the player when a player exists. Returns runtime entity id, runtime actor id, name, status (alive/unconscious/dead), position/rotation, distance to the player, hit points, alive/enabled/target/named/crowd flags, is_enforcer / sees_through_disguise (true when the actor can see through your CURRENT disguise), is_potential_enforcer, is_dynamic_enforcer, and outfit. Placeholder editor actors (John Doe / Jane Doe, 'Fix me!' outfits) are excluded by default. Use 'limit', 'max_distance' (meters) and 'include_dead' to filter.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "include_dead": { "type": "boolean", "description": "Include dead actors. Defaults to true." },
+                        "include_dead": { "type": "boolean", "description": "Include dead/unconscious actors. Defaults to true." },
+                        "include_placeholders": { "type": "boolean", "description": "Include placeholder editor actors (John Doe / Jane Doe). Default false." },
                         "limit": { "type": "integer", "minimum": 1, "maximum": 500, "description": "Maximum number of actors to return. Defaults to 100." },
                         "max_distance": { "type": "number", "minimum": 0, "description": "Only include actors within this distance (meters) of the player." }
                     },

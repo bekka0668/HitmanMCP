@@ -173,12 +173,15 @@ namespace {
         // Walk extras
         bool m_Crouch = false;      // toggle crouch on at the start of the walk (C)
         bool m_OpenDoors = true;    // when blocked near a door, turn to it and press E, then re-plan
+        std::string m_StopWhen;     // "" | "interaction_available" | "pickup_available"
+        std::string m_StopTargetId; // optional item entity id for pickup_available
 
         // Interaction steps (pickup / take_disguise / drag_body / dump_body)
         std::string m_InteractId;       // item entity id (decimal) or actor id (decimal)
         std::string m_InteractQuery;    // item title query or actor name
         float m_Reach = 3.0f;           // max distance to the target before giving up
         int m_MaxTries = 4;
+        bool m_VerifyPrompt = true;     // pickup: check the focused prompt belongs to the target before pressing F
     };
 
     struct StepState {
@@ -237,6 +240,8 @@ namespace {
         // Interaction steps (pickup / take_disguise / drag_body / dump_body).
         int m_InteractPhase = 0;
         int m_InteractTries = 0;
+        int m_PromptChecks = 0;
+        uint64_t m_PromptCheckAt = 0;
         uint64_t m_InteractAt = 0;
         bool m_DumpSeen = false; // m_bIsBeingDumped was observed during the G hold (dump animation started)
         uint64_t m_TargetEntity = 0;
@@ -255,6 +260,7 @@ namespace {
         SVector3 m_LastDoorPoint{};
         bool m_HasLastDoor = false;
         uint64_t m_DoorCooldownUntil = 0; // do not press E again at the same door for a while (it may already be open)
+        uint64_t m_NextStopCheck = 0;     // throttle for interaction-aware stop checks (stop_when)
         // Pathfinding waypoints for walk_xyz (computed on the game thread when the step starts).
         std::vector<SVector3> m_PathPoints;
         size_t m_PathIndex = 0;
@@ -518,6 +524,19 @@ namespace {
             s_Step.m_Crouch = ToolArgs::Bool(p_Obj, "crouch", false, false);
             s_Step.m_TeleportIfStuck = s_Pathfind ? false : ToolArgs::Bool(p_Obj, "teleport_if_stuck", false, false);
             s_Step.m_TimeoutMs = ToolArgs::ClampedInt(p_Obj, "timeout_ms", s_Pathfind ? 60000 : 30000, 100, 600000);
+            if (ToolArgs::Has(p_Obj, "stop_when")) {
+                std::string s_StopWhen = ToolArgs::String(p_Obj, "stop_when", false);
+                std::transform(s_StopWhen.begin(), s_StopWhen.end(), s_StopWhen.begin(), [](const unsigned char p_C) { return static_cast<char>(std::tolower(p_C)); });
+                if (s_StopWhen != "interaction_available" && s_StopWhen != "pickup_available") {
+                    throw ToolArgs::Error("stop_when must be 'interaction_available' or 'pickup_available'.");
+                }
+                s_Step.m_StopWhen = s_StopWhen;
+            }
+            if (ToolArgs::Has(p_Obj, "stop_when_target_id")) {
+                s_Step.m_StopTargetId = p_Obj["stop_when_target_id"].is_string()
+                    ? p_Obj["stop_when_target_id"].get<std::string>()
+                    : std::to_string(ToolArgs::UInt64(p_Obj, "stop_when_target_id", true));
+            }
             if (s_Pathfind) {
                 s_Step.m_Stealth = ToolArgs::Bool(p_Obj, "stealth", false, true);
                 s_Step.m_AvoidTrespass = ToolArgs::Bool(p_Obj, "avoid_trespass", false, true);
@@ -546,6 +565,7 @@ namespace {
             }
             s_Step.m_Reach = static_cast<float>(ClampF(static_cast<float>(ToolArgs::Number(p_Obj, "reach", false, 3.0)), 0.5f, 10.0f));
             s_Step.m_MaxTries = static_cast<int>(ToolArgs::ClampedInt(p_Obj, "max_tries", 4, 1, 12));
+            s_Step.m_VerifyPrompt = ToolArgs::Bool(p_Obj, "verify_prompt", false, true);
             s_Step.m_TimeoutMs = ToolArgs::ClampedInt(p_Obj, "timeout_ms", 15000, 100, 120000);
             return s_Step;
         }
@@ -716,6 +736,11 @@ namespace {
         return Globals::GameTimeManager && Globals::GameTimeManager->m_bPaused;
     }
 
+    std::string PausedMessage(const char* p_Blocked) {
+        return std::string("The game is paused (usually a tutorial popup, pause menu or dialog is open), so ") + p_Blocked +
+            ". Dismiss popups with Enter (or Esc for menus), or take a screenshot to see what is open, then retry. Only call set_paused(false) if you paused the game yourself with set_paused(true).";
+    }
+
     void ReleaseMoveKeys(StepState& p_State) {
         if (p_State.m_WDown) {
             InputTools::InjectKey("w", false);
@@ -873,6 +898,26 @@ namespace {
     bool IsPlayerCrouched();
     float Distance3DF(const SVector3& p_A, const SVector3& p_B);
 
+    // Interaction/aiming steps often leave the camera tilted steeply down at the floor
+    // (items on counters, bodies, door handles). Before a step finishes, nudge the mouse
+    // up once if the pitch is very low so the next screenshot / decision is usable.
+    void NudgeCameraPitchUpIfNeeded(StepState& p_State, const float p_MinPitchDeg = -25.0f, const float p_TargetPitchDeg = -8.0f) {
+        CameraView s_Camera;
+        if (!GetCameraView(s_Camera)) {
+            return;
+        }
+        if (s_Camera.PitchDeg >= p_MinPitchDeg) {
+            return;
+        }
+        const float s_ErrorUp = p_TargetPitchDeg - s_Camera.PitchDeg; // positive = look up
+        const float s_Gain = (std::max)(p_State.m_GainY, 0.01f);
+        int s_Dy = static_cast<int>(-s_ErrorUp / s_Gain);
+        s_Dy = (std::max)(-900, (std::min)(900, s_Dy));
+        if (s_Dy != 0) {
+            InputTools::InjectMouseMoveRelative(0, s_Dy);
+        }
+    }
+
     TickResult TickWalk(Step& p_Step, StepState& p_State, const uint64_t p_Now) {
         if (p_State.m_Stage == 0) {
             p_State.m_Stage = 1;
@@ -894,13 +939,64 @@ namespace {
         }
 
         if (IsPaused()) {
-            return Fail("The game is paused; unpause it with set_paused(false) before walking.");
+            return Fail(PausedMessage("walking cannot start right now"));
         }
 
         ZSpatialEntity* s_Spatial = nullptr;
         SVector3 s_Position{};
         if (!GetPlayerSpatial(s_Spatial, s_Position)) {
             return Fail("No local player is available right now.");
+        }
+
+        // Interaction-aware stop: end the walk as soon as the desired prompt is available
+        // in front of the player instead of walking to the exact coordinates and timing out
+        // (e.g. F PICK UP shows up ~1.3 m before the item centre).
+        if (!p_Step.m_StopWhen.empty() && p_Now >= p_State.m_NextStopCheck) {
+            p_State.m_NextStopCheck = p_Now + 150;
+            const double s_MaxPromptDist = p_Step.m_StopWhen == "pickup_available" ? 1.55 : 2.0;
+            const nlohmann::json s_Prompts = GameplayTools::GetInteractionPromptJson(s_MaxPromptDist, 10, true);
+            const nlohmann::json* s_FoundPrompt = nullptr;
+            if (s_Prompts.contains("prompts") && s_Prompts["prompts"].is_array()) {
+                for (const auto& s_P : s_Prompts["prompts"]) {
+                    if (!s_P.value("in_front", false) || s_P.value("distance", 99.0) > s_MaxPromptDist) {
+                        continue;
+                    }
+                    const std::string s_Kind = s_P.value("kind", std::string());
+                    const std::string s_Prompt = s_P.value("prompt", std::string());
+                    if (p_Step.m_StopWhen == "pickup_available") {
+                        if (s_Kind != "item" || s_Prompt != "Pick up") {
+                            continue;
+                        }
+                        if (!p_Step.m_StopTargetId.empty() && s_P.value("id", std::string()) != p_Step.m_StopTargetId) {
+                            continue;
+                        }
+                        s_FoundPrompt = &s_P;
+                        break;
+                    }
+                    if (p_Step.m_StopWhen == "interaction_available") {
+                        if (s_Prompt.empty() || s_Prompt == "Subdue") {
+                            continue;
+                        }
+                        s_FoundPrompt = &s_P;
+                        break;
+                    }
+                }
+            }
+            if (s_FoundPrompt != nullptr) {
+                const float s_DistXY = std::hypot(p_Step.m_Tx - s_Position.x, p_Step.m_Ty - s_Position.y);
+                if (s_DistXY > p_Step.m_Tolerance) {
+                    ReleaseMoveKeys(p_State);
+                    return Done({
+                        { "reached", false },
+                        { "stopped_because", p_Step.m_StopWhen },
+                        { "prompt", *s_FoundPrompt },
+                        { "position", VecJson(s_Position) },
+                        { "distance_to_target_xy", s_DistXY },
+                        { "teleported", false },
+                        { "stuck_attempts", p_State.m_StuckTries }
+                    });
+                }
+            }
         }
 
         // ----- Pathfinding walk (walk_xyz): follow reasoning-grid waypoints -----
@@ -1437,9 +1533,41 @@ namespace {
                             std::to_string(p_Step.m_Ty) + ", " + std::to_string(p_Step.m_Tz) + "). Backing up and sidestepping was tried " +
                             std::to_string(p_State.m_StuckTries) + " times. A dynamic obstacle (NPC, closed door, car) or an unreachable spot is blocking the way.";
                         if (p_State.m_DoorAttempted) {
+                            // Check what the prompt reader sees near the door instead of blindly
+                            // claiming the door is locked (a false LOCKED hint while the HUD shows
+                            // E OPEN/E CLOSE was a common complaint).
+                            bool s_SawUnlock = false;
+                            bool s_SawOpenClose = false;
+                            const nlohmann::json s_Prompts = GameplayTools::GetInteractionPromptJson(3.0, 12, false);
+                            if (s_Prompts.contains("prompts") && s_Prompts["prompts"].is_array()) {
+                                for (const auto& s_P : s_Prompts["prompts"]) {
+                                    if (s_P.value("kind", std::string()) != "action") {
+                                        continue;
+                                    }
+                                    std::string s_Prompt = s_P.value("prompt", std::string());
+                                    std::string s_Action = s_P.value("action", std::string());
+                                    std::transform(s_Prompt.begin(), s_Prompt.end(), s_Prompt.begin(), [](const unsigned char p_C) { return static_cast<char>(std::tolower(p_C)); });
+                                    std::transform(s_Action.begin(), s_Action.end(), s_Action.begin(), [](const unsigned char p_C) { return static_cast<char>(std::tolower(p_C)); });
+                                    if (s_Prompt.find("unlock") != std::string::npos) {
+                                        s_SawUnlock = true;
+                                    }
+                                    if (s_Prompt == "open" || s_Prompt == "close" || s_Action.find("door") != std::string::npos) {
+                                        s_SawOpenClose = true;
+                                    }
+                                }
+                            }
                             s_Message += " A door was nearby and E was pressed " + std::to_string(p_State.m_DoorTries) +
                                 " time(s) toward (" + std::to_string(p_State.m_DoorPoint.x) + ", " + std::to_string(p_State.m_DoorPoint.y) + ", " +
-                                std::to_string(p_State.m_DoorPoint.z) + ") without getting through - it is probably LOCKED. If the prompt shows Unlock: press G (item panel), select the lockpick and press Enter to use it (or find the key), or route around the door.";
+                                std::to_string(p_State.m_DoorPoint.z) + ") without getting through.";
+                            if (s_SawUnlock) {
+                                s_Message += " The prompt reader lists an 'Unlock' prompt: the door is locked - press G (item panel), select the lockpick and press Enter to use it (or find the key), or route around the door.";
+                            }
+                            else if (s_SawOpenClose) {
+                                s_Message += " A door prompt (Open/Close) is still in range: the door may already be OPEN (pressing E again would CLOSE it), or you are at the wrong side / the leaf or an NPC blocks the doorway. Try sidestepping through the opening instead of pressing E again.";
+                            }
+                            else {
+                                s_Message += " No door prompt is in range right now: you may be too far or on the wrong side of the door, or another obstacle blocks the way.";
+                            }
                         }
                         s_Message += " Take a screenshot/get_player, wait or move aside, and pick a target on the open floor near the destination (elevated items on counters/tables are reached from the nearest walkable node).";
                         return Fail(s_Message);
@@ -1475,7 +1603,7 @@ namespace {
             p_State.m_DeadlineAt = p_Now + static_cast<uint64_t>(p_Step.m_TimeoutMs);
         }
         if (IsPaused()) {
-            return Fail("The game is paused; unpause it with set_paused(false) before aiming.");
+            return Fail(PausedMessage("aiming cannot start right now"));
         }
         if (!InputTools::EnsureForeground(true)) {
             if (!InputTools::StealFocusEnabled()) {
@@ -1612,7 +1740,7 @@ namespace {
             p_State.m_InteractTries = 0;
         }
         if (IsPaused()) {
-            return Fail("The game is paused; unpause it with set_paused(false) before picking up items.");
+            return Fail(PausedMessage("picking up items cannot start right now"));
         }
         const GameplayTools::ItemTargetInfo s_Target = GameplayTools::FindItemTarget(p_Step.m_InteractId, p_Step.m_InteractQuery, true);
         if (!s_Target.m_Found) {
@@ -1621,6 +1749,7 @@ namespace {
                 nlohmann::json s_Done = {
                     { "picked", true },
                     { "verified", "item_no_longer_in_world" },
+                    { "prompt_verified", p_Step.m_VerifyPrompt },
                     { "tries", p_State.m_InteractTries },
                     { "held_item", GameplayTools::GetHeldItemJson() }
                 };
@@ -1639,6 +1768,7 @@ namespace {
             return Done({
                 { "picked", true },
                 { "already_owned", p_State.m_InteractTries == 0 },
+                { "prompt_verified", p_Step.m_VerifyPrompt && p_State.m_InteractTries > 0 },
                 { "item", s_ItemJson },
                 { "tries", p_State.m_InteractTries },
                 { "held_item", GameplayTools::GetHeldItemJson() }
@@ -1677,6 +1807,40 @@ namespace {
                 return Fail(s_AimResult.m_Error);
             }
             if (s_AimResult.m_Done) {
+                if (p_Step.m_VerifyPrompt) {
+                    // Do not press F on a clustered pile unless the focused pickup candidate is
+                    // our target; otherwise F would grab a different item (wrong-item pickup).
+                    const nlohmann::json s_Prompts = GameplayTools::GetInteractionPromptJson(static_cast<double>(p_Step.m_Reach) + 0.5, 12, true);
+                    const std::string s_TargetId = std::to_string(s_Target.m_EntityId);
+                    const nlohmann::json* s_Focused = nullptr;
+                    if (s_Prompts.contains("prompts") && s_Prompts["prompts"].is_array()) {
+                        for (const auto& s_P : s_Prompts["prompts"]) {
+                            if (s_P.value("kind", std::string()) == "item" && s_P.value("prompt", std::string()) == "Pick up" &&
+                                s_P.value("in_front", true)) {
+                                s_Focused = &s_P;
+                                break;
+                            }
+                        }
+                    }
+                    if (s_Focused != nullptr && s_Focused->value("id", std::string()) != s_TargetId) {
+                        if (p_State.m_PromptChecks == 0) {
+                            p_State.m_PromptChecks = 1;
+                            p_State.m_PromptCheckAt = p_Now;
+                            return Running();
+                        }
+                        if (p_Now - p_State.m_PromptCheckAt < 250) {
+                            return Running();
+                        }
+                        const std::string s_FocusedTitle = s_Focused->value("description", s_Focused->value("title", std::string("another item")));
+                        return Fail(
+                            "Refusing to press F: the focused pickup prompt is for '" + s_FocusedTitle + "' (id " +
+                            s_Focused->value("id", std::string("?")) + ", " +
+                            std::to_string(s_Focused->value("distance", 0.0)) + " m) instead of the requested '" + s_Target.m_Title +
+                            "' (id " + s_TargetId + ", " + std::to_string(s_Dist) + " m). Clustered items can steal the focus; move closer / aim at the exact item with aim_at, or pick up the focused item deliberately, or pass verify_prompt=false if you are sure."
+                        );
+                    }
+                    p_State.m_PromptChecks = 0;
+                }
                 InputTools::InjectKeyTap("f", 90, true);
                 p_State.m_InteractPhase = 1;
                 p_State.m_InteractAt = p_Now;
@@ -1707,7 +1871,7 @@ namespace {
             p_State.m_OutfitBefore = GameplayTools::GetPlayerOutfitKey();
         }
         if (IsPaused()) {
-            return Fail("The game is paused; unpause it with set_paused(false) before taking a disguise.");
+            return Fail(PausedMessage("taking a disguise cannot start right now"));
         }
         ZActor* s_Actor = ResolveActorSpec(p_Step);
         if (!s_Actor) {
@@ -1792,7 +1956,7 @@ namespace {
             p_State.m_InteractTries = 0;
         }
         if (IsPaused()) {
-            return Fail("The game is paused; unpause it with set_paused(false) before dragging a body.");
+            return Fail(PausedMessage("dragging a body cannot start right now"));
         }
         ZActor* s_Actor = ResolveActorSpec(p_Step);
         if (!s_Actor) {
@@ -1884,7 +2048,7 @@ namespace {
             p_State.m_DumpSeen = false;
         }
         if (IsPaused()) {
-            return Fail("The game is paused; unpause it with set_paused(false) before dumping a body.");
+            return Fail(PausedMessage("dumping a body cannot start right now"));
         }
         ZActor* s_Actor = ResolveActorSpec(p_Step);
         if (!s_Actor) {
@@ -2027,7 +2191,7 @@ namespace {
                 });
             }
             if (IsPaused()) {
-                return Fail("The game is paused; unpause it with set_paused(false) before calling equip_item.");
+                return Fail(PausedMessage("equip_item cannot start right now"));
             }
             p_State.m_DeadlineAt = p_Now + static_cast<uint64_t>(p_Step.m_TimeoutMs);
             p_State.m_ForegroundFails = 0;
@@ -2137,7 +2301,7 @@ namespace {
         // Stages 11-14 intentionally open the inventory UI (Tab), which pauses the game while it
         // is open; only treat a paused game as an error outside those auto-draw stages.
         if (IsPaused() && p_State.m_Stage < 10) {
-            return Fail("The game is paused; unpause it with set_paused(false) before shooting.");
+            return Fail(PausedMessage("shooting cannot start right now"));
         }
         if (!InputTools::EnsureForeground(true)) {
             if (!InputTools::StealFocusEnabled()) {
@@ -2172,7 +2336,7 @@ namespace {
                         return Running();
                     }
                     if (IsPaused()) {
-                        return Fail("The game is paused; unpause it with set_paused(false) before shooting.");
+                        return Fail(PausedMessage("shooting cannot start right now"));
                     }
                     p_State.m_DeadlineAt += 25000; // inventory equipping/cycling needs a few seconds
                     p_State.m_AutoEquipped = true;
@@ -2727,6 +2891,19 @@ namespace {
             std::to_string(g_Job.m_DragRecoveries) + "/3): walking back to the body";
         return true;
     }
+
+    bool AnyActorBeingDragged() {
+        if (!Globals::ActorManager) {
+            return false;
+        }
+        for (const auto& s_Entry : Globals::ActorManager->m_activatedActors) {
+            ZActor* s_Actor = s_Entry.m_pInterfaceRef;
+            if (s_Actor && (s_Actor->m_bIsBeingDragged || s_Actor->m_bIsBeingDumped)) {
+                return true;
+            }
+        }
+        return false;
+    }
 }
 
 namespace Automation {
@@ -2744,10 +2921,33 @@ namespace Automation {
             s_State.m_PhaseAt = p_NowMs;
         }
         if (s_State.m_DeadlineAt != 0 && p_NowMs >= s_State.m_DeadlineAt) {
-            FailJob(
-                g_Job, p_NowMs,
-                "Step '" + std::string(StepTypeName(s_Step.m_Type)) + "' timed out after " + std::to_string(s_Step.m_TimeoutMs) + " ms."
-            );
+            std::string s_Message = "Step '" + std::string(StepTypeName(s_Step.m_Type)) + "' timed out after " + std::to_string(s_Step.m_TimeoutMs) + " ms";
+            ZSpatialEntity* s_Spatial = nullptr;
+            SVector3 s_Pos{};
+            const bool s_HasPos = GetPlayerSpatial(s_Spatial, s_Pos);
+            if (s_HasPos) {
+                s_Message += " at player position (" + std::to_string(s_Pos.x) + ", " + std::to_string(s_Pos.y) + ", " + std::to_string(s_Pos.z) + ")";
+            }
+            if (s_Step.m_Type == StepType::WalkTo || s_Step.m_Type == StepType::WalkXyz) {
+                if (s_HasPos) {
+                    const float s_Dx = s_Step.m_Tx - s_Pos.x;
+                    const float s_Dy = s_Step.m_Ty - s_Pos.y;
+                    s_Message += ", distance_remaining_xy " + std::to_string(std::hypot(s_Dx, s_Dy)) + " m";
+                }
+                if (!s_State.m_PathPoints.empty()) {
+                    const size_t s_Wp = (std::min)(s_State.m_PathIndex + 1, s_State.m_PathPoints.size());
+                    s_Message += ", waypoint " + std::to_string(s_Wp) + "/" + std::to_string(s_State.m_PathPoints.size());
+                }
+                s_Message += ", stuck_attempts " + std::to_string(s_State.m_StuckTries) + ", door_attempts " + std::to_string(s_State.m_DoorTries);
+                const uint64_t s_LastProgress = s_State.m_BestAt != 0 && p_NowMs >= s_State.m_BestAt ? p_NowMs - s_State.m_BestAt : 0;
+                s_Message += ", last_progress_ms " + std::to_string(s_LastProgress);
+            }
+            else if (s_Step.m_Type == StepType::PickUp || s_Step.m_Type == StepType::TakeDisguise ||
+                s_Step.m_Type == StepType::DragBody || s_Step.m_Type == StepType::DumpBody) {
+                s_Message += ", interaction_tries " + std::to_string(s_State.m_InteractTries);
+            }
+            s_Message += ". Diagnostics: call get_situation or screenshot to see what blocked it (paused popup? door? obstacle? out of reach?), then move to a nearby intermediate point, cancel_action, or retry closer. If the game was paused, press Enter to dismiss the popup first.";
+            FailJob(g_Job, p_NowMs, s_Message);
             return;
         }
 
@@ -2770,6 +2970,14 @@ namespace Automation {
             return;
         }
         if (s_Result.m_Done) {
+            if (s_Step.m_Type != StepType::AimAt && s_Step.m_Type != StepType::Shoot &&
+                s_Step.m_Type != StepType::EquipItem && !AnyActorBeingDragged()) {
+                try {
+                    NudgeCameraPitchUpIfNeeded(g_Job.m_StateData);
+                }
+                catch (...) {
+                }
+            }
             FinishStep(g_Job, p_NowMs, s_Result.m_Result);
         }
     }
@@ -2974,6 +3182,10 @@ namespace Automation {
                 s_WalkArgs["y"] = s_Item.m_Y;
                 s_WalkArgs["z"] = s_Item.m_Z;
                 s_WalkArgs["tolerance"] = ToolArgs::Number(p_Arguments, "tolerance", false, 0.5);
+                if (!s_WalkArgs.contains("stop_when")) {
+                    s_WalkArgs["stop_when"] = "pickup_available";
+                    s_WalkArgs["stop_when_target_id"] = std::to_string(s_Item.m_EntityId);
+                }
                 if (!s_WalkArgs.contains("timeout_ms")) {
                     s_WalkArgs["timeout_ms"] = 60000;
                 }
@@ -3261,6 +3473,8 @@ namespace Automation {
                         "wait_if_exposed": { "type": "boolean", "description": "Pause up to 5 s when the next stretch is watched while your current spot is safe. Default true." },
                         "crouch": { "type": "boolean", "description": "Toggle crouch (C) at the start of the walk if standing (quieter/smaller profile). Stays crouched after the walk. Default false." },
                         "open_doors": { "type": "boolean", "description": "Doors in pathfinding: when blocked near a door action, turn to it, press E (Open) and re-plan. If E does not open it the failure explains the lockpick prompt. Default true." },
+                        "stop_when": { "type": "string", "enum": [ "interaction_available", "pickup_available" ], "description": "Interaction-aware stop: end the walk early as soon as an interaction prompt is in front of you (interaction_available: any action/item/actor prompt within ~2 m; pickup_available: a Pick up prompt within ~1.55 m). Result reports stopped_because + prompt. Default: walk to the coordinates." },
+                        "stop_when_target_id": { "type": [ "string", "integer" ], "description": "For stop_when=pickup_available: only stop for this item entity id." },
                         "line_of_sight": { "type": "boolean", "description": "Occlusion raycasts: walls/cover block actor vision cones (ZCollisionManager static raycasts). Default true." }
                     },
                     "required": [ "x", "y", "z" ],
@@ -3409,7 +3623,7 @@ namespace Automation {
         const nlohmann::json s_InteractTools = nlohmann::json::parse(R"JSON([
             {
                 "name": "pick_up_item",
-                "description": "Pick up a world item (start async job; poll get_action_status). Choose the item with 'item_id' (entity id from list_items / get_situation) or 'query' (title/item-id substring, e.g. 'Coin'; nearest unowned match wins). With walk=true (default) it first pathfinds (stealth-aware) to the item's position if you are more than ~1.4 m away, then aims the camera at the item, presses F, and VERIFIES the item is now owned (result: picked:true, item, held_item, tries). If F does nothing it retries up to max_tries and then fails with the distance and a hint. Items on counters/tables snap to the nearest walkable node and are still in reach. Args also accept the walk_to_xyz options (stealth, avoid_trespass, allow_trespass, wait_if_exposed, run, crouch, tolerance, timeout_ms). Runs as one job with a walk step + pickup step.",
+                "description": "Pick up a world item (start async job; poll get_action_status). Choose the item with 'item_id' (entity id from list_items / get_situation) or 'query' (title/item-id substring, e.g. 'Coin'; nearest unowned match wins). With walk=true (default) it first pathfinds (stealth-aware) to the item's position if you are more than ~1.4 m away; the walk step stops early as soon as the target's Pick up prompt is in front of you (stop_when=pickup_available), then the pickup step aims the camera at the item, verifies the focused prompt belongs to the target before pressing F (verify_prompt, default true; refuses instead of grabbing a different clustered item), presses F, and VERIFIES the item is now owned (result: picked:true, item, held_item, tries, prompt_verified). If F does nothing it retries up to max_tries and then fails with the distance and a hint. Items on counters/tables snap to the nearest walkable node and are still in reach. Args also accept the walk_to_xyz options (stealth, avoid_trespass, allow_trespass, wait_if_exposed, run, crouch, tolerance, timeout_ms). Runs as one job with a walk step + pickup step.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -3417,6 +3631,7 @@ namespace Automation {
                         "query": { "type": "string", "description": "Item title/item-id substring (e.g. 'Coin', 'Lockpick', 'ICA19'). Nearest unowned match." },
                         "walk": { "type": "boolean", "description": "Walk to the item first when farther than ~1.4 m. Default true." },
                         "max_tries": { "type": "integer", "minimum": 1, "maximum": 12, "description": "Max F presses while aiming at the item. Default 4." },
+                        "verify_prompt": { "type": "boolean", "description": "Before pressing F, verify that the focused pickup prompt belongs to the requested item; refuses instead of grabbing a different clustered item. Default true." },
                         "reach": { "type": "number", "description": "Max distance (m) you may be from the item to try pressing F. Default 3." },
                         "tolerance": { "type": "number", "description": "Walk arrival tolerance in metres for the walk step. Default 0.5." },
                         "stealth": { "type": "boolean", "description": "Stealth-aware walking for the walk step. Default true." },
