@@ -25,7 +25,11 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <limits>
+#include <memory>
+#include <mutex>
 #include <queue>
 #include <string>
 #include <thread>
@@ -668,50 +672,206 @@ namespace {
     }
 
     // Exact trespass map: labels every nav node with the game's own disguise-zone /
-    // ZTrespassingRuleEntity evaluation for the current outfit. Cached per grid + outfit.
-    const SReasoningGrid* g_ExactGrid = nullptr;
-    std::string g_ExactOutfit;
-    std::vector<uint8_t> g_ExactMap;
-    bool g_ExactBuilt = false;
+    // ZTrespassingRuleEntity evaluation for the current outfit. Cached per grid + outfit
+    // in memory and on disk (keyed by a hash of the nav node geometry), and built with a
+    // small worker pool because the native zone query costs ~6 ms per node (~8 s for the
+    // 1219 Freeform nodes on one thread, ~1 s with 8 threads).
+    struct ExactMapEntry {
+        std::vector<uint8_t> m_Map;
+    };
+    std::unordered_map<std::string, std::shared_ptr<ExactMapEntry>> g_ExactMapCache;
+    std::atomic<bool> g_ExactBuilding{ false };
+
+    uint64_t HashGridGeometry(const SReasoningGrid* p_Grid, const int p_Count) {
+        uint64_t s_Hash = 1469598103934665603ull;
+        auto s_Mix = [&s_Hash](const void* p_Data, const size_t p_Size) {
+            const auto* s_Bytes = static_cast<const uint8_t*>(p_Data);
+            for (size_t i = 0; i < p_Size; ++i) {
+                s_Hash ^= s_Bytes[i];
+                s_Hash *= 1099511628211ull;
+            }
+        };
+        s_Mix(&p_Count, sizeof(p_Count));
+        for (int i = 0; i < p_Count; ++i) {
+            const SGWaypoint* s_Node = p_Grid->GetNode(static_cast<unsigned short>(i));
+            const float s_Zero[3] = { 0.0f, 0.0f, 0.0f };
+            if (s_Node && IsValidNodePos(s_Node->vPos)) {
+                const float s_Pos[3] = { s_Node->vPos.x, s_Node->vPos.y, s_Node->vPos.z };
+                s_Mix(s_Pos, sizeof(s_Pos));
+            }
+            else {
+                s_Mix(s_Zero, sizeof(s_Zero));
+            }
+        }
+        return s_Hash;
+    }
+
+    std::filesystem::path GetExactCacheDirectory() {
+        wchar_t s_ExePath[MAX_PATH]{};
+        const DWORD s_Len = GetModuleFileNameW(nullptr, s_ExePath, MAX_PATH);
+        if (s_Len == 0) {
+            return {};
+        }
+        std::filesystem::path s_Dir = std::filesystem::path(std::wstring(s_ExePath, s_Len)).parent_path() / "mods" / "HitmanMCP_cache";
+        std::error_code s_Error;
+        std::filesystem::create_directories(s_Dir, s_Error);
+        return s_Dir;
+    }
+
+    std::string SanitizeCacheName(const std::string& p_Value) {
+        std::string s_Out;
+        s_Out.reserve(p_Value.size());
+        for (const char s_Char : p_Value) {
+            const bool s_Ok = (s_Char >= 'a' && s_Char <= 'z') || (s_Char >= 'A' && s_Char <= 'Z') ||
+                (s_Char >= '0' && s_Char <= '9') || s_Char == '-' || s_Char == '_';
+            s_Out.push_back(s_Ok ? s_Char : '_');
+        }
+        return s_Out;
+    }
+
+    bool LoadExactMapFromDisk(const uint64_t p_GeometryHash, const std::string& p_Outfit, const int p_Count, std::vector<uint8_t>& p_Map) {
+        const std::filesystem::path s_Dir = GetExactCacheDirectory();
+        if (s_Dir.empty()) {
+            return false;
+        }
+        const std::string s_Name = "trespass_v1_" + std::to_string(p_GeometryHash) + "_" + SanitizeCacheName(p_Outfit) + ".bin";
+        const std::filesystem::path s_Path = s_Dir / s_Name;
+        std::ifstream s_File(s_Path, std::ios::binary);
+        if (!s_File) {
+            return false;
+        }
+        char s_Magic[8]{};
+        uint32_t s_Count = 0;
+        s_File.read(s_Magic, 8);
+        s_File.read(reinterpret_cast<char*>(&s_Count), sizeof(s_Count));
+        if (!s_File || std::memcmp(s_Magic, "HMCPTSP1", 8) != 0 || s_Count != static_cast<uint32_t>(p_Count)) {
+            return false;
+        }
+        std::vector<uint8_t> s_Map(static_cast<size_t>(p_Count));
+        s_File.read(reinterpret_cast<char*>(s_Map.data()), static_cast<std::streamsize>(s_Map.size()));
+        if (!s_File || s_File.gcount() != static_cast<std::streamsize>(s_Map.size())) {
+            return false;
+        }
+        p_Map = std::move(s_Map);
+        return true;
+    }
+
+    void SaveExactMapToDisk(const uint64_t p_GeometryHash, const std::string& p_Outfit, const std::vector<uint8_t>& p_Map) {
+        const std::filesystem::path s_Dir = GetExactCacheDirectory();
+        if (s_Dir.empty()) {
+            return;
+        }
+        const std::string s_Name = "trespass_v1_" + std::to_string(p_GeometryHash) + "_" + SanitizeCacheName(p_Outfit) + ".bin";
+        const std::filesystem::path s_Path = s_Dir / s_Name;
+        const std::filesystem::path s_Tmp = s_Dir / (s_Name + ".tmp");
+        std::ofstream s_File(s_Tmp, std::ios::binary | std::ios::trunc);
+        if (!s_File) {
+            return;
+        }
+        const uint32_t s_Count = static_cast<uint32_t>(p_Map.size());
+        s_File.write("HMCPTSP1", 8);
+        s_File.write(reinterpret_cast<const char*>(&s_Count), sizeof(s_Count));
+        s_File.write(reinterpret_cast<const char*>(p_Map.data()), static_cast<std::streamsize>(p_Map.size()));
+        s_File.close();
+        std::error_code s_Error;
+        std::filesystem::rename(s_Tmp, s_Path, s_Error);
+        if (s_Error) {
+            std::filesystem::remove(s_Tmp, s_Error);
+        }
+    }
+
+    std::vector<uint8_t> ComputeExactMap(const SReasoningGrid* p_Grid, const int p_Count) {
+        struct NodeQuery { int m_Index; SVector3 m_Pos; };
+        std::vector<NodeQuery> s_Nodes;
+        s_Nodes.reserve(static_cast<size_t>(p_Count));
+        for (int i = 0; i < p_Count; ++i) {
+            const SGWaypoint* s_Node = p_Grid->GetNode(static_cast<unsigned short>(i));
+            if (s_Node && IsValidNodePos(s_Node->vPos)) {
+                s_Nodes.push_back({ i, ToVec(s_Node->vPos) });
+            }
+        }
+        if (s_Nodes.empty()) {
+            return {};
+        }
+        // Warm up the game's zone tree on the calling (game) thread so the worker threads
+        // only read the already-initialized structure.
+        {
+            bool s_Queried = false;
+            NativeState::IsTrespassingAt(s_Nodes[0].m_Pos, &s_Queried);
+        }
+        std::vector<uint8_t> s_Map(static_cast<size_t>(p_Count), 0);
+        std::atomic<size_t> s_Next{ 0 };
+        std::atomic<bool> s_AnyQueried{ false };
+        const auto s_Worker = [&]() {
+            for (;;) {
+                const size_t s_I = s_Next.fetch_add(1, std::memory_order_relaxed);
+                if (s_I >= s_Nodes.size()) {
+                    return;
+                }
+                bool s_Queried = false;
+                const bool s_Trespassing = NativeState::IsTrespassingAt(s_Nodes[s_I].m_Pos, &s_Queried);
+                if (s_Queried) {
+                    s_Map[static_cast<size_t>(s_Nodes[s_I].m_Index)] = s_Trespassing ? 2 : 1;
+                    s_AnyQueried.store(true, std::memory_order_relaxed);
+                }
+            }
+        };
+        const unsigned s_Hardware = std::thread::hardware_concurrency();
+        const int s_Threads = (std::max)(1, (std::min)(8, static_cast<int>(s_Hardware > 2 ? s_Hardware - 2 : 1)));
+        if (s_Threads <= 1 || s_Nodes.size() < 32) {
+            s_Worker();
+        }
+        else {
+            std::vector<std::thread> s_Pool;
+            s_Pool.reserve(static_cast<size_t>(s_Threads));
+            for (int t = 0; t < s_Threads; ++t) {
+                s_Pool.emplace_back(s_Worker);
+            }
+            for (std::thread& s_Thread : s_Pool) {
+                if (s_Thread.joinable()) {
+                    s_Thread.join();
+                }
+            }
+        }
+        if (!s_AnyQueried.load(std::memory_order_relaxed)) {
+            return {};
+        }
+        return s_Map;
+    }
 
     const std::vector<uint8_t>* GetExactTrespassMap(const SReasoningGrid* p_Grid, const std::string& p_OutfitKey, const int p_Count) {
         if (p_Grid == nullptr || p_Count <= 0 || !NativeState::IsTrespassExactAvailable()) {
             return nullptr;
         }
         const std::string s_Outfit = NormalizeOutfitKey(p_OutfitKey);
-        if (g_ExactBuilt && g_ExactGrid == p_Grid && g_ExactOutfit == s_Outfit &&
-            static_cast<int>(g_ExactMap.size()) == p_Count) {
-            return &g_ExactMap;
+        const uint64_t s_GeometryHash = HashGridGeometry(p_Grid, p_Count);
+        const std::string s_Key = std::to_string(reinterpret_cast<uintptr_t>(p_Grid)) + "|" + s_Outfit + "|" + std::to_string(s_GeometryHash);
+        const auto s_Found = g_ExactMapCache.find(s_Key);
+        if (s_Found != g_ExactMapCache.end() && s_Found->second && static_cast<int>(s_Found->second->m_Map.size()) == p_Count) {
+            return &s_Found->second->m_Map;
         }
-        std::vector<uint8_t> s_Map(static_cast<size_t>(p_Count), 0);
-        bool s_AnyQueried = false;
-        for (int i = 0; i < p_Count; ++i) {
-            const SGWaypoint* s_Node = p_Grid->GetNode(static_cast<unsigned short>(i));
-            if (!s_Node || !IsValidNodePos(s_Node->vPos)) {
-                continue;
-            }
-            bool s_Queried = false;
-            const bool s_Trespassing = NativeState::IsTrespassingAt(ToVec(s_Node->vPos), &s_Queried);
-            if (s_Queried) {
-                s_Map[static_cast<size_t>(i)] = s_Trespassing ? 2 : 1;
-                s_AnyQueried = true;
+        std::vector<uint8_t> s_Map;
+        bool s_Ok = LoadExactMapFromDisk(s_GeometryHash, s_Outfit, p_Count, s_Map);
+        if (!s_Ok) {
+            g_ExactBuilding.store(true, std::memory_order_relaxed);
+            s_Map = ComputeExactMap(p_Grid, p_Count);
+            g_ExactBuilding.store(false, std::memory_order_relaxed);
+            s_Ok = !s_Map.empty();
+            if (s_Ok) {
+                SaveExactMapToDisk(s_GeometryHash, s_Outfit, s_Map);
             }
         }
-        if (!s_AnyQueried) {
+        if (!s_Ok) {
             return nullptr;
         }
-        g_ExactGrid = p_Grid;
-        g_ExactOutfit = s_Outfit;
-        g_ExactMap = std::move(s_Map);
-        g_ExactBuilt = true;
-        return &g_ExactMap;
+        auto s_Entry = std::make_shared<ExactMapEntry>();
+        s_Entry->m_Map = std::move(s_Map);
+        const auto s_Inserted = g_ExactMapCache.emplace(s_Key, std::move(s_Entry));
+        return &s_Inserted.first->second->m_Map;
     }
 
     void ClearExactTrespassMap() {
-        g_ExactGrid = nullptr;
-        g_ExactOutfit.clear();
-        g_ExactMap.clear();
-        g_ExactBuilt = false;
+        g_ExactMapCache.clear();
     }
 }
 
@@ -831,6 +991,8 @@ namespace Pathfinding {
         const bool s_Stealth = p_Options != nullptr && p_Options->m_Enabled;
         const bool s_AvoidTrespass = p_Options != nullptr && p_Options->m_AvoidTrespass;
         const bool s_LineOfSight = p_Options == nullptr || p_Options->m_LineOfSight;
+        const std::vector<SVector3> s_AvoidPoints = p_Options != nullptr ? p_Options->m_AvoidPoints : std::vector<SVector3>{};
+        const float s_AvoidRadius = p_Options != nullptr ? p_Options->m_AvoidRadius : 1.0f;
         g_LosRaycasts = 0;
         g_LosBlocked = 0;
         StealthReport s_Report;
@@ -952,6 +1114,7 @@ namespace Pathfinding {
         int s_Goal = -1;
         int s_Expanded = 0;
         int s_BlockedEdgesSkipped = 0;
+        int s_AvoidedStuckNodes = 0;
         int s_FirstBlockedNode = -1;
         const float s_ExposureScale = p_Options != nullptr ? (std::max)(0.0f, p_Options->m_ExposureScale) : 1.0f;
         while (!s_Open.empty()) {
@@ -984,6 +1147,20 @@ namespace Pathfinding {
                     continue;
                 }
                 const float4& s_NPos = s_Grid->GetNode(static_cast<unsigned short>(s_Neighbor))->vPos;
+                if (!s_AvoidPoints.empty() && !s_IsGoalNode(s_Neighbor)) {
+                    bool s_Avoided = false;
+                    for (const SVector3& s_Avoid : s_AvoidPoints) {
+                        if (std::fabs(s_NPos.z - s_Avoid.z) <= 1.5f &&
+                            std::hypot(s_NPos.x - s_Avoid.x, s_NPos.y - s_Avoid.y) <= s_AvoidRadius) {
+                            s_Avoided = true;
+                            break;
+                        }
+                    }
+                    if (s_Avoided) {
+                        ++s_AvoidedStuckNodes;
+                        continue;
+                    }
+                }
                 const float s_Dx = s_NPos.x - s_CurrentPos.x;
                 const float s_Dy = s_NPos.y - s_CurrentPos.y;
                 const float s_Dz = s_NPos.z - s_CurrentPos.z;
@@ -1018,7 +1195,10 @@ namespace Pathfinding {
                 if (s_FirstBlockedNode >= 0 && s_FirstBlockedNode < s_Count) {
                     const SVector3 s_BlockedPos = ToVec(s_Grid->GetNode(static_cast<unsigned short>(s_FirstBlockedNode))->vPos);
                     s_BlockedText = "(" + std::to_string(s_BlockedPos.x) + ", " + std::to_string(s_BlockedPos.y) + ", " + std::to_string(s_BlockedPos.z) + ")";
+                    s_Report.m_BlockedNodePos = s_BlockedPos;
+                    s_Report.m_HasBlockedNodePos = true;
                 }
+                s_Report.m_AvoidedTrespassEdges = s_BlockedEdgesSkipped;
                 s_Report.m_Warnings.push_back("Avoided " + std::to_string(s_BlockedEdgesSkipped) + " edges into " +
                     (s_Report.m_TrespassExact ? std::string("trespass-zone nav nodes") : std::string("learned restricted nav nodes")));
                 return s_Fail(
@@ -1095,6 +1275,93 @@ namespace Pathfinding {
                 s_Report.m_Warnings.push_back("Route passes through " + std::to_string(s_Report.m_ExposedWaypoints) +
                     " exposed nav node(s); highest risk observer: " + s_Report.m_TopObserver);
             }
+            s_Report.m_AvoidedTrespassEdges = s_BlockedEdgesSkipped;
+            s_Report.m_AvoidedStuckNodes = s_AvoidedStuckNodes;
+            s_Report.m_TrespassExactBuilding = g_ExactBuilding.load(std::memory_order_relaxed);
+            // Detour breakdown (C-19): shortest grid path ignoring stealth/trespass cost.
+            {
+                std::vector<float> s_PlainG(static_cast<size_t>(s_Count), c_Inf);
+                std::vector<int> s_PlainCame(static_cast<size_t>(s_Count), -1);
+                std::vector<uint8_t> s_PlainClosed(static_cast<size_t>(s_Count), 0);
+                std::priority_queue<QueueEntry, std::vector<QueueEntry>, std::greater<QueueEntry>> s_PlainOpen;
+                s_PlainG[static_cast<size_t>(s_Start)] = 0.0f;
+                s_PlainOpen.push({ s_Heuristic(s_Start), s_Start });
+                int s_PlainGoal = -1;
+                int s_PlainExpanded = 0;
+                while (!s_PlainOpen.empty()) {
+                    const auto [s_PF, s_PCurrent] = s_PlainOpen.top();
+                    (void)s_PF;
+                    s_PlainOpen.pop();
+                    if (s_PlainClosed[static_cast<size_t>(s_PCurrent)]) {
+                        continue;
+                    }
+                    s_PlainClosed[static_cast<size_t>(s_PCurrent)] = 1;
+                    if (s_IsGoalNode(s_PCurrent)) {
+                        s_PlainGoal = s_PCurrent;
+                        break;
+                    }
+                    if (++s_PlainExpanded > 200000) {
+                        break;
+                    }
+                    const SGWaypoint* s_PNode = s_Grid->GetNode(static_cast<unsigned short>(s_PCurrent));
+                    const float4 s_PCurrentPos = s_PNode->vPos;
+                    for (int k = 0; k < 8; ++k) {
+                        const int s_PNeighbor = s_PNode->Neighbors[k];
+                        if (!ValidEdge(s_Grid, s_Valid, s_PCurrent, s_PNeighbor, s_Count) || s_PlainClosed[static_cast<size_t>(s_PNeighbor)]) {
+                            continue;
+                        }
+                        const float4& s_PNPos = s_Grid->GetNode(static_cast<unsigned short>(s_PNeighbor))->vPos;
+                        const float s_PDx = s_PNPos.x - s_PCurrentPos.x;
+                        const float s_PDy = s_PNPos.y - s_PCurrentPos.y;
+                        const float s_PDz = s_PNPos.z - s_PCurrentPos.z;
+                        const float s_PCost = std::sqrt(s_PDx * s_PDx + s_PDy * s_PDy + s_PDz * s_PDz);
+                        const float s_PTentative = s_PlainG[static_cast<size_t>(s_PCurrent)] + s_PCost;
+                        if (s_PTentative < s_PlainG[static_cast<size_t>(s_PNeighbor)]) {
+                            s_PlainG[static_cast<size_t>(s_PNeighbor)] = s_PTentative;
+                            s_PlainCame[static_cast<size_t>(s_PNeighbor)] = s_PCurrent;
+                            s_PlainOpen.push({ s_PTentative + s_Heuristic(s_PNeighbor), s_PNeighbor });
+                        }
+                    }
+                }
+                if (s_PlainGoal >= 0) {
+                    float s_PlainLen = 0.0f;
+                    for (int s_At = s_PlainGoal; s_At >= 0 && s_At != s_Start; s_At = s_PlainCame[static_cast<size_t>(s_At)]) {
+                        const int s_Prev = s_PlainCame[static_cast<size_t>(s_At)];
+                        if (s_Prev < 0) {
+                            break;
+                        }
+                        const SVector3 s_A = ToVec(s_Grid->GetNode(static_cast<unsigned short>(s_Prev))->vPos);
+                        const SVector3 s_B = ToVec(s_Grid->GetNode(static_cast<unsigned short>(s_At))->vPos);
+                        s_PlainLen += std::sqrt((s_B.x - s_A.x) * (s_B.x - s_A.x) + (s_B.y - s_A.y) * (s_B.y - s_A.y) + (s_B.z - s_A.z) * (s_B.z - s_A.z));
+                    }
+                    s_Report.m_PlainPathLength = s_PlainLen;
+                    s_Report.m_DetourDistance = (std::max)(0.0f, s_Report.m_PathLength - s_PlainLen);
+                    s_Report.m_DetourRatio = s_PlainLen > 0.05f ? s_Report.m_PathLength / s_PlainLen : 1.0f;
+                    if (s_Report.m_DetourRatio > 1.25f && s_Report.m_DetourDistance > 2.0f) {
+                        std::string s_Why;
+                        if (s_Stealth && s_Report.m_ExposedWaypoints > 0) {
+                            s_Why += "stealth (avoiding " + std::to_string(s_Report.m_ExposedWaypoints) + " exposed nav node(s))";
+                        }
+                        if (s_BlockedEdgesSkipped > 0) {
+                            if (!s_Why.empty()) s_Why += ", ";
+                            s_Why += "trespass (" + std::to_string(s_BlockedEdgesSkipped) + " restricted edge(s) skipped)";
+                        }
+                        if (s_AvoidedStuckNodes > 0) {
+                            if (!s_Why.empty()) s_Why += ", ";
+                            s_Why += "avoiding " + std::to_string(s_AvoidedStuckNodes) + " node(s) near recent stuck spots";
+                        }
+                        if (s_Why.empty()) {
+                            s_Why = "weighted A* costs";
+                        }
+                        char s_Ratio[32]{};
+                        std::snprintf(s_Ratio, sizeof(s_Ratio), "%.2f", s_Report.m_DetourRatio);
+                        s_Report.m_Warnings.push_back(
+                            "Detour: route is " + std::to_string(s_Report.m_PathLength) + " m vs shortest " + std::to_string(s_PlainLen) +
+                            " m (+" + std::to_string(s_Report.m_DetourDistance) + " m, x" + s_Ratio + ") because of " + s_Why +
+                            "; exposure_score=" + std::to_string(s_Report.m_ExposureScore) + ", max_node_risk=" + std::to_string(s_Report.m_MaxNodeRisk));
+                    }
+                }
+            }
         }
 
         // Emit nodes after the start node (the player is already near the start node).
@@ -1137,6 +1404,55 @@ namespace Pathfinding {
         return s_Info;
     }
 
+    std::vector<ObserverExposure> EvaluateObservers(const SVector3& p_Position, const bool p_LineOfSight) {
+        std::vector<ObserverExposure> s_Result;
+        const std::vector<Observer> s_Observers = CollectObservers();
+        for (const Observer& s_Observer : s_Observers) {
+            ObserverExposure s_Out;
+            s_Out.m_Name = s_Observer.m_Name;
+            s_Out.m_Position = s_Observer.m_Position;
+            s_Out.m_Forward = s_Observer.m_Forward;
+            s_Out.m_Range = s_Observer.m_Range;
+            s_Out.m_HalfFovDeg = std::acos((std::max)(-1.0f, (std::min)(1.0f, s_Observer.m_HalfFovCos))) * 57.2957795f;
+            s_Out.m_Guard = s_Observer.m_Guard;
+            s_Out.m_Enforcer = s_Observer.m_Enforcer;
+            const float s_Dx = p_Position.x - s_Observer.m_Position.x;
+            const float s_Dy = p_Position.y - s_Observer.m_Position.y;
+            s_Out.m_Distance = std::hypot(s_Dx, s_Dy);
+            const bool s_SameFloor = std::fabs(p_Position.z - s_Observer.m_Position.z) <= 3.0f;
+            if (s_Out.m_Distance <= s_Observer.m_Range && s_SameFloor) {
+                const float s_Cos = s_Out.m_Distance > 0.35f ? (s_Dx * s_Observer.m_Forward.x + s_Dy * s_Observer.m_Forward.y) / s_Out.m_Distance : 1.0f;
+                if (s_Cos >= s_Observer.m_HalfFovCos) {
+                    bool s_InCone = true;
+                    if (p_LineOfSight) {
+                        const SVector3 s_Eye(s_Observer.m_Position.x, s_Observer.m_Position.y, s_Observer.m_Position.z + 1.55f);
+                        const SVector3 s_Target(p_Position.x, p_Position.y, p_Position.z + 1.25f);
+                        if (!HasLineOfSight(s_Eye, s_Target)) {
+                            s_InCone = false;
+                            s_Out.m_BeenOccluded = true;
+                        }
+                    }
+                    s_Out.m_InCone = s_InCone;
+                }
+            }
+            if (s_Out.m_InCone) {
+                const float s_Closeness = 1.0f - s_Out.m_Distance / s_Observer.m_Range;
+                s_Out.m_Risk = s_Observer.m_Weight * (0.35f + 0.65f * s_Closeness);
+                if (s_Out.m_Distance < 1.8f) {
+                    s_Out.m_Risk += s_Observer.m_Weight * 0.5f;
+                }
+            }
+            else if (s_Out.m_Distance < 1.5f) {
+                s_Out.m_Risk = s_Observer.m_Weight * 0.25f;
+            }
+            s_Result.push_back(std::move(s_Out));
+        }
+        std::sort(s_Result.begin(), s_Result.end(), [](const ObserverExposure& p_A, const ObserverExposure& p_B) {
+            return p_A.m_Risk > p_B.m_Risk;
+        });
+        return s_Result;
+    }
+
     void LearnTrespassAt(const SVector3& p_Position, const bool p_Restricted, const std::string& p_OutfitKey, const float p_Radius) {
         const SReasoningGrid* s_Grid = GetGrid();
         if (!s_Grid) {
@@ -1173,7 +1489,9 @@ namespace Pathfinding {
         }
         const int s_Count = GetNodeCount(s_Grid);
         s_Summary.m_TotalNodes = s_Count;
-        if (const std::vector<uint8_t>* s_Exact = GetExactTrespassMap(s_Grid, p_OutfitKey, s_Count)) {
+        const std::vector<uint8_t>* s_Exact = GetExactTrespassMap(s_Grid, p_OutfitKey, s_Count);
+        s_Summary.m_ExactBuilding = g_ExactBuilding.load(std::memory_order_relaxed);
+        if (s_Exact != nullptr) {
             s_Summary.m_ExactUsed = true;
             for (const uint8_t s_Code : *s_Exact) {
                 if (s_Code == 1) ++s_Summary.m_ExactLegalNodes;
@@ -1203,5 +1521,17 @@ namespace Pathfinding {
         g_TrespassByOutfit.clear();
         g_TrespassGrid = nullptr;
         ClearExactTrespassMap();
+    }
+
+    bool PrefetchExactTrespassMap(const std::string& p_OutfitKey) {
+        const SReasoningGrid* s_Grid = GetGrid();
+        if (!s_Grid) {
+            return false;
+        }
+        const int s_Count = GetNodeCount(s_Grid);
+        if (s_Count <= 0) {
+            return false;
+        }
+        return GetExactTrespassMap(s_Grid, p_OutfitKey, s_Count) != nullptr;
     }
 }

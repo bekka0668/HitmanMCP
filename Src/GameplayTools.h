@@ -11,6 +11,13 @@ namespace GameplayTools {
     void Tick(uint64_t p_NowMs);
     void Shutdown();
 
+    // Current mission attempt identity (increments on mission start / save load / restart).
+    struct MissionAttemptInfo {
+        uint64_t m_AttemptId = 0;
+        std::string m_ResetReason;
+    };
+    MissionAttemptInfo GetMissionAttemptInfo();
+
     // ini [general] auto_holster_illegal (opt-in, default false): automatically tap H to
     // holster an illegal item that is in hand while idle/walking (never while aiming/shooting).
     void SetAutoHolsterIllegal(bool p_Enable);

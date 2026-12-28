@@ -34,6 +34,8 @@ private:
         std::function<McpToolResult()> Function;
         std::promise<McpToolResult> Promise;
         std::atomic<bool> Cancelled{ false };
+        bool m_HideOverlay = false;      // screenshot with hide_overlay=true: defer 2 frames
+        uint64_t m_QueuedAt = 0;
     };
 
     McpToolResult CallTool(const std::string& p_Name, const nlohmann::json& p_Arguments);
@@ -51,6 +53,8 @@ private:
 
     std::mutex m_QueueMutex;
     std::deque<std::shared_ptr<PendingCall>> m_PendingCalls;
+    std::deque<std::shared_ptr<PendingCall>> m_DeferredCalls; // overlay-free screenshots waiting for a clean frame
+    std::atomic<uint64_t> m_SuppressOverlayUntilMs{ 0 };      // skip drawing the MCP Requests overlay until this tick
     bool m_ShuttingDown = false;
 
     std::unique_ptr<McpServer> m_Server;

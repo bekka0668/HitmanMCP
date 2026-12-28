@@ -473,7 +473,8 @@ namespace ScreenTools {
             { "path", s_SavedPath },
             { "capture", s_CaptureMode },
             { "game_foreground", s_GameForeground },
-            { "includes_cursor", s_IncludeCursor }
+            { "includes_cursor", s_IncludeCursor },
+            { "overlay_hidden", ToolArgs::Bool(p_Arguments, "hide_overlay", false, false) }
         };
         if (s_Cropped) {
             s_Payload["crop"] = nlohmann::json::array({ s_CropX, s_CropY, s_CropW, s_CropH });
@@ -524,6 +525,7 @@ namespace ScreenTools {
                         "save": { "type": "boolean", "description": "Save the image to disk. Default true." },
                         "path": { "type": "string", "description": "Optional output path (absolute, or relative to the HITMAN 3 folder). Extension is appended if missing." },
                         "cursor": { "type": "boolean", "description": "Draw the mouse cursor into the capture. Default false." },
+                        "hide_overlay": { "type": "boolean", "description": "Hide the in-game 'MCP Requests' feed for ~2 rendered frames so it is NOT baked into this screenshot (the overlay returns right after; the capture is deferred by ~2 frames). Default false." },
                         "activate": { "type": "boolean", "description": "Bring the game to the foreground before capturing (switches focus to the game). Default false." }
                     },
                     "additionalProperties": false

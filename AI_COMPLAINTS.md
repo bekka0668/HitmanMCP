@@ -22,29 +22,29 @@ Astra 6.3 headline quotes: "70% playing Hitman, 30% debugging a navigation contr
 | C-01 | rating | Subdued (pacified) NPC counted as a kill → false `silent_assassin_lost` | High | astra 6.3 + user | FIXED |
 | C-02 | rating | Ledger persisted across save load/attempts (old kills/alarms/elapsed shown while SA indicator green) | Critical | astra 6.3 | FIXED |
 | C-03 | rating/alerts | `alerts.status: searching` ambiguous (seen with green SA indicator) and treated as `alarms_or_combat` → heuristic too pessimistic | High | astra 6.3 | FIXED |
-| C-04 | rating | Game's actual Silent Assassin eligibility indicator not exposed | High | astra 6.3 | OPEN |
-| C-05 | navigation | Door traversal fails after unlocking (garage gate), flips doors, stuck on doorframes; door open state not queryable | High | astra 6.3 | OPEN |
-| C-06 | prompts | Door "locked" heuristic false positives while HUD shows `E OPEN` / `E CLOSE` | High | astra 6.3 | PARTIAL |
-| C-07 | navigation | Stuck on crates re-picks the same blocked waypoint; staircase recovery slow | High | astra 6.3 | OPEN |
+| C-04 | rating | Game's actual Silent Assassin eligibility indicator not exposed | High | astra 6.3 | FIXED |
+| C-05 | navigation | Door traversal fails after unlocking (garage gate), flips doors, stuck on doorframes; door open state not queryable | High | astra 6.3 | PARTIAL |
+| C-06 | prompts | Door "locked" heuristic false positives while HUD shows `E OPEN` / `E CLOSE` | High | astra 6.3 | FIXED |
+| C-07 | navigation | Stuck on crates re-picks the same blocked waypoint; staircase recovery slow | High | astra 6.3 | FIXED |
 | C-08 | interaction | `pick_up_item` pressed F on Lockpick but took the remote explosive (clustered items, 1.79 m) | High | astra 6.3 | FIXED |
-| C-09 | safety | `subdue_actor` defaults to `teleport=true`; wants a legitimate-gameplay-only mode | High | astra 6.3 | PARTIAL |
+| C-09 | safety | `subdue_actor` defaults to `teleport=true`; wants a legitimate-gameplay-only mode | High | astra 6.3 | FIXED |
 | C-10 | navigation | Walk times out while `F PICK UP` is already on screen; movement targets object centres (exit car) | Medium | astra 6.3 | PARTIAL |
 | C-11 | errors | Timeout errors have no diagnostics | Medium | astra 6.3 | FIXED |
 | C-12 | camera | Camera left pointing at the floor after walks | Medium | astra 6.3 | FIXED |
 | C-13 | errors | Paused popup says "unpause with set_paused(false)" instead of "press Enter to dismiss the popup" | Medium | astra 6.3 | FIXED |
-| C-14 | interaction | Input accepted ≠ interaction completed (walked off before T applied; 350 ms G-hold did nothing) | Medium | astra 6.3 | OPEN |
-| C-15 | UX | No structured menu / save info; loaded a wrong older autosave | Medium | astra 6.3 | OPEN |
+| C-14 | interaction | Input accepted ≠ interaction completed (walked off before T applied; 350 ms G-hold did nothing) | Medium | astra 6.3 | FIXED |
+| C-15 | UX | No structured menu / save info; loaded a wrong older autosave | Medium | astra 6.3 | PARTIAL |
 | C-16 | tooling | Screenshots are 2560×1440 (~251 KB); no width/height/crop/quality params | Medium | astra 6.3 | FIXED |
-| C-17 | tooling | MCP Requests overlay is baked into every screenshot | Medium | astra 6.3 | OPEN |
-| C-18 | navigation | Trespass avoidance rejects plausible dock/ramp routes; doesn't say clearly which node blocks | Medium | astra 6.3 | OPEN |
-| C-19 | navigation | Stealth detours unintuitive (walked back toward garage); wants cost breakdown | Medium | astra 6.3 | OPEN |
-| C-20 | performance | Initial `get_situation` slow (~4.2 s) and slower around outfit changes | Low | astra 6.3 | OPEN |
+| C-17 | tooling | MCP Requests overlay is baked into every screenshot | Medium | astra 6.3 | FIXED |
+| C-18 | navigation | Trespass avoidance rejects plausible dock/ramp routes; doesn't say clearly which node blocks | Medium | astra 6.3 | FIXED |
+| C-19 | navigation | Stealth detours unintuitive (walked back toward garage); wants cost breakdown | Medium | astra 6.3 | FIXED |
+| C-20 | performance | Initial `get_situation` slow (~4.2 s) and slower around outfit changes | Low | astra 6.3 | FIXED |
 | C-21 | items | Untranslated item titles (`…_poisonable_redwineglass_title`) | Low | astra 6.3 | PARTIAL |
 | C-22 | actors | Placeholder actors (`John Doe / Fix me!`, `Jane Doe / NoName` at 0,0,-50) clutter `get_actors` | Low | astra 6.3 | FIXED |
-| C-23 | actions | `list_actions`: generic "Press Button" names, some entries missing a top-level position | Low | astra 6.3 | PARTIAL |
-| C-24 | feature | Higher-level helpers: `look_at_actor/xyz`, `walk_through_door`, `follow_actor`, `interact_with_current_prompt`, interaction-aware stop | — | astra 6.3 | PARTIAL |
-| C-25 | feature | Area intel time dimension: approaching enforcers, active observers, `estimated_safe_window_seconds` | — | astra 6.3 | OPEN |
-| C-26 | feature | More live state: current interaction/animation, standing/crouching/blocked, who is detecting you + progress, door open, item in interaction range | — | astra 6.3 | OPEN |
+| C-23 | actions | `list_actions`: generic "Press Button" names, some entries missing a top-level position | Low | astra 6.3 | FIXED |
+| C-24 | feature | Higher-level helpers: `look_at_actor/xyz`, `walk_through_door`, `follow_actor`, `interact_with_current_prompt`, interaction-aware stop | — | astra 6.3 | FIXED |
+| C-25 | feature | Area intel time dimension: approaching enforcers, active observers, `estimated_safe_window_seconds` | — | astra 6.3 | FIXED |
+| C-26 | feature | More live state: current interaction/animation, standing/crouching/blocked, who is detecting you + progress, door open, item in interaction range | — | astra 6.3 | PARTIAL |
 
 ## Fix status (dev pass, unreleased)
 
@@ -65,7 +65,28 @@ Verified live on Freeform Training (test_fixes 17/17, test_v010 21/21, test_v09 
 - **C-23 PARTIAL** - list_actions now falls back to the 3D prompt position / subaction context position when the action object has no spatial position, so every entry with a locatable prompt has a top-level position. Semantic action names still open.
 - **C-24 PARTIAL** - embedded instructions and playbook now point at `aim_at {x,y,z}|{actor_name,part}` and `get_area_intel`, `subdue_actor` legit default, and the rating/ledger details. Dedicated helpers (walk_through_door/follow_actor) still open.
 
-Still open / next: C-04 real SA indicator RE, C-05 door traversal, C-07 failed-waypoint memory + stairs, C-14 interaction completion, C-15 menu/save info, C-17 overlay-free screenshot, C-18 blocking-node detail, C-19 detour cost breakdown, C-20 first get_situation warmup, C-25/C-26 live-state features.
+
+### Second dev pass (all remaining complaints, unreleased)
+
+Verified live on Freeform Training: tool count 65, SA HUD indicator flips on non-target kill, saves list 32 slots, screenshot hide_overlay visually clean, follow_actor reached Ewan, interact_with_current_prompt pressed F, legit mode blocks kill_actor/subdue teleport, plan_path detour fields, pick_up_item still picks Lockpick with prompt verification, exact map disk cache hit (get_situation 67 ms).
+
+- **C-04 FIXED** - reverse-engineered the game's own HUD Silent Assassin indicator: `ZHUDSilentAssassinOptionController` (vtable RVA 0x1EBEF78, subobject vtable 0x1EBEF40; +0x58 = live eligible bool, +0x40..+0x43 component flags). NativeState scans for the object in the background (validated), exposes `get_situation.silent_assassin` and `get_mission_status.rating.game_indicator`; when available `rating.rating_source = "game_hud_indicator"` and `rating`/`silent_assassin_possible` follow the game flag instead of the heuristic. Verified eligible=true at clean start, flips to false with `violation_flag=true` after killing non-target Ewan.
+- **C-05 PARTIAL** - door assist now waits 1.4 s after pressing E for the door/gate animation, never re-presses the same door for 20 s (prevents toggling an already-open door closed), and the failure message inspects the prompt reader (Unlock vs Open/Close vs none) instead of always saying LOCKED. Full reliable traversal of every gate/doorframe not exhaustively verified.
+- **C-06 FIXED** - prompt reader now evaluates each subaction's `usable_condition` entity (`ZValueBool_Operation_Signal.m_bValue` via new ReflectionTools::TryReadBoolProperty) and skips unusable subactions, plus suppresses stale Unlock when Open/Close exists and ranks Unlock lower. On the closed gate only 'Open' is listed (stale Unlock filtered out).
+- **C-07 FIXED** - walk controller records the waypoint where it got stuck and passes it as avoid point (radius 1 m) on the next re-plan; A* skips nodes near avoid points (goal nodes allowed) and reports `avoided_stuck_nodes`. If avoiding leaves no route it retries without the avoid list.
+- **C-09 FIXED** - `set_playstyle {mode:"legit"|"standard"|"cheats"}` (session-wide, `get_state.playstyle`): legit rejects teleport_player, teleport_actor, kill_actor, revive_actor, set_disguise, set_player_invincible, subdue_actor teleport=true and teleport_if_stuck with `blocked_by_playstyle`. subdue_actor default remains teleport=false.
+- **C-10 PARTIAL** - stop_when on walk_to_xyz (`interaction_available` / `pickup_available` + `stop_when_target_id`); pick_up_item walk stops as soon as the target's Pick up prompt is in front (~1.55 m). Navigation still targets given coordinates (agents choose adjacent floor spots; list_actions/get_interaction_prompt provide positions).
+- **C-14 FIXED** - interaction results now carry explicit verification: take_disguise {changed, verified:"outfit_key_changed", input_accepted}, drag_body {dragging, verified:"is_being_dragged"}, pick_up {picked, prompt_verified, verified}, dump {hidden, verified}; jobs wait for the live state change rather than just the key press.
+- **C-15 PARTIAL** - get_state adds `menu` {paused, in_gameplay, stage_name, open_overlay_guess}, `playstyle`, `attempt` {attempt_id, ledger_reset_reason} and `include_saves:true` lists AutoSave*/QuickSave* slots newest-first with modified time/size/path/steam_user (verified 32 slots). Exact active-menu/selected-option text and save metadata inside the encrypted save are still not read.
+- **C-17 FIXED** - screenshot {hide_overlay:true} suppresses the in-game MCP Requests overlay for ~450 ms and defers the capture by ~140 ms (2-frame promise deferral in HitmanMCP, no game-thread block); verified the saved image has the overlay gone while normal screenshots keep it.
+- **C-18 FIXED** - blocked_by_trespass responses already name the first blocked node coordinates and skipped edge count; now also expose structured `blocked_node_position` and `avoided_trespass_edges` in plan_path/walk stealth reports.
+- **C-19 FIXED** - stealth report adds `plain_path_length`, `detour_distance`, `detour_ratio`, `avoided_trespass_edges`, `avoided_stuck_nodes`, and a warning when detour ratio > 1.25 and > 2 m explaining stealth/trespass/stuck reasons + exposure score. Verified plan_path: 52.9 m vs 39.7 m shortest (x1.33) with warning.
+- **C-20 FIXED** - exact zone map now built with a worker pool (up to 8 threads; native tree warmed up on game thread), cached in memory and on disk under Retail\\mods\\HitmanMCP_cache keyed by grid geometry hash + outfit, and prefetched by set_disguise (`trespass_map_prefetched`, `trespass_map_build_ms`). First build 8.2 s -> ~1.7-1.9 s; cached load then get_situation ~40-67 ms.
+- **C-21 PARTIAL** - raw localization keys are prettified in list_items/get_situation/prompts (title_raw preserved); real string-table lookup still not available.
+- **C-23 FIXED** - list_actions adds top-level `prompt` and `description` from its subactions (Open/Close/Unlock/etc instead of generic names), positions fall back to prompt position / subaction context, and include_subactions adds condition entities.
+- **C-24 FIXED** - aim_at already covered look_at_actor/xyz (now front-loaded in instructions/playbook); added follow_actor (async straight-line approach/follow with stuck recovery), interact_with_current_prompt (presses current prompt key, holds G for Dump, G+Enter for Unlock), walk_to_xyz stop_when interaction-aware stop; door traversal is integrated in walk_to_xyz open_doors.
+- **C-25 FIXED** - frame-tick actor motion tracker (velocity/closing speed); get_area_intel.witnesses adds active_observers, occluded_observers, approaching_enforcers (closing speed/ETA), estimated_safe_window_seconds (linear motion + fixed facing, 0 if in cone now, null if none predicted within 12 s) and safe_to {subdue, change_disguise, poison, heuristic}; actors_within_radius adds approaching/closing_speed_mps/speed_mps.
+- **C-26 PARTIAL** - get_situation.player.live adds stance/crouched heuristic, velocity/moving, movement flags, dragging_body(+name), current_job; alerts adds counts.unconscious_witnesses/alertable_* and attention meters (raw scale); nearby items add in_reach (~1.6 m) and prompt entries in_interaction_reach; get_area_intel adds per-observer active list. Exact HUD prompt focus, current animation name and physical door-open state remain unexposed (door state needs another engine RE).
 
 ---
 
@@ -93,22 +114,22 @@ Still open / next: C-04 real SA indicator RE, C-05 door traversal, C-07 failed-w
 - **Fix direction:** don't classify `searching` alone as a hard SA violation (or downgrade to `at_risk` warning unless body found / spotted / combat evidence); expose the real SA indicator (C-04).
 
 ### C-04 — Game's real Silent Assassin eligibility indicator not exposed
-- **Severity:** High · **Status:** OPEN · **By:** astra 6.3 (Bug 16, §4)
+- **Severity:** High · **Status:** FIXED · **By:** astra 6.3 (Bug 16, §4)
 - **Ask:** read the actual in-game SA indicator (green crossed-pistols icon / rating eligibility state) so `get_mission_status.rating` is exact instead of a heuristic. Reviewer relied on the icon + results screen (final result was official SA).
 - Related: v0.12 "Real rating / SA violation RE" in ROADMAP.
 
 ### C-05 — Door traversal unreliable
-- **Severity:** High · **Status:** OPEN · **By:** astra 6.3 (Bug 4)
+- **Severity:** High · **Status:** PARTIAL · **By:** astra 6.3 (Bug 4)
 - **Symptom:** after legitimately unlocking the garage gate, `walk_to_xyz` still failed to cross it: `Stuck at (-40.737114, -3.117628, 0.492557) while pathfinding near waypoint 1/9 at (-40.475002, -0.225006, 0.550001) … A door was nearby and E was pressed 2 time(s) … without getting through - it is probably LOCKED.` It opened/closed doors while trying to recover. Similar inside the yacht and at a lower-deck doorframe.
 - **Ask:** dedicated door traversal: approach correct side, determine actual open state, open once, wait for animation, walk through the centre, verify crossing. Also queries for whether a nearby door is physically open.
 
 ### C-06 — Door "locked" false positives
-- **Severity:** High · **Status:** PARTIAL · **By:** astra 6.3 (Bug 3)
+- **Severity:** High · **Status:** FIXED · **By:** astra 6.3 (Bug 3)
 - **Symptom:** `get_interaction_prompt` reported "Door (locked - use the lockpick from the item panel or find a key)" while the screenshot showed `E OPEN`, and later `E CLOSE`; happened multiple times, also after a successful lockpick.
 - **Impact:** couldn't tell whether navigation failed due to a lock or being physically stuck.
 
 ### C-07 — Stuck on static obstacles / same blocked waypoint / stairs
-- **Severity:** High · **Status:** OPEN · **By:** astra 6.3 (Bugs 5, 6)
+- **Severity:** High · **Status:** FIXED · **By:** astra 6.3 (Bugs 5, 6)
 - **Symptom:** crates at the dock: two attempts both routed to the same blocked waypoint `(-17.525, -42.525, 0.55)`; recovery by manual sidestep did not change the plan. Staircase escape: stuck at `(-7.757, -12.493, 4.325)` near a stair waypoint; manual camera rotate + W for 1.7 s solved it after the controller had spent much longer.
 - **Ask:** remember failed edges/waypoints for a cooldown and exclude them from replanning; better staircase/narrow-passage handling.
 
@@ -118,7 +139,7 @@ Still open / next: C-04 real SA indicator RE, C-05 door traversal, C-07 failed-w
 - **Ask:** verify the focused prompt before pressing F (stop at the prompt 'F PICK UP / LOCKPICK'); treat interaction availability, not just distance, as the success condition; don't spam F on a cluster. Accidental illegal-item pickup is a real risk.
 
 ### C-09 — `subdue_actor` teleport default & legitimate-only mode
-- **Severity:** High (usability/safety) · **Status:** PARTIAL · **By:** astra 6.3 (§1 Q1, §5 Q4)
+- **Severity:** High (usability/safety) · **Status:** FIXED · **By:** astra 6.3 (§1 Q1, §5 Q4)
 - **Symptom:** `subdue_actor` defaults to `teleport: true`; the reviewer feared using the obvious stealth tool in a no-cheat run and subdued manually with Q. Wants a session-wide `legitimate_gameplay_only` mode that disables/disallows cheats (`kill_actor`, teleports, `set_disguise`, `set_player_invincible`, `revive_actor`) and compound tools that teleport.
 - Related: ROADMAP "Tool profiles (observe / standard / cheats)".
 
@@ -140,11 +161,11 @@ Still open / next: C-04 real SA indicator RE, C-05 door traversal, C-07 failed-w
 - **Symptom:** after picking up rat poison a tutorial popup paused the game; `walk_to_xyz` failed with "The game is paused; unpause it with set_paused(false) before walking." The normal fix is pressing Enter to dismiss the popup. Wants the message to say so (a tutorial/menu may be open → inspect screen / press Enter) and not push a cheat first.
 
 ### C-14 — Input accepted ≠ interaction completed
-- **Severity:** Medium · **Status:** OPEN · **By:** astra 6.3 (Bug 22)
+- **Severity:** Medium · **Status:** FIXED · **By:** astra 6.3 (Bug 22)
 - **Symptom:** walked away after pressing T on the subdued engineer — next screenshot showed the training suit still on; had to walk back and retry. Holding G for 350 ms at the locked gate did nothing; a longer hold worked. Wants explicit stages: input accepted / released / interaction started / completed / failed. Also "reliable animation completion detection".
 
 ### C-15 — No structured menu / save information
-- **Severity:** Medium · **Status:** OPEN · **By:** astra 6.3 (Bugs 21, 26)
+- **Severity:** Medium · **Status:** PARTIAL · **By:** astra 6.3 (Bugs 21, 26)
 - **Symptom:** loading from the pause menu was screenshot-driven; accidentally opened NVIDIA Highlights, Load instead of Save; loaded an older autosave from a previous attempt (discovered only from surroundings/NPC state/elapsed time).
 - **Ask:** reliable active-menu / selected-option / transition info; a save list with mission name, timestamp, outfit, elapsed time, objectives; expose a save/attempt identity.
 
@@ -153,19 +174,19 @@ Still open / next: C-04 real SA indicator RE, C-05 door traversal, C-07 failed-w
 - **Symptom:** 2560×1440 JPEG ~251 KB; the reviewer wrote a resize workflow to 768×432 previews. Ask: native `width`/`height`/crop/quality params (`{"format":"jpeg","width":960,"quality":70,"save":false}`), optional HUD crop.
 
 ### C-17 — MCP Requests overlay baked into screenshots
-- **Severity:** Medium · **Status:** OPEN · **By:** astra 6.3 (Bug 24)
+- **Severity:** Medium · **Status:** FIXED · **By:** astra 6.3 (Bug 24)
 - **Symptom:** the translucent in-game request feed covered the upper-left of every screenshot (objectives, menus, prompts). Ask: an option to exclude the overlay from captures while keeping it on screen for the human.
 
 ### C-18 — Trespass avoidance rejects plausible routes
-- **Severity:** Medium (uncertain) · **Status:** OPEN · **By:** astra 6.3 (Bug 13)
+- **Severity:** Medium (uncertain) · **Status:** FIXED · **By:** astra 6.3 (Bug 13)
 - **Symptom:** `No route avoiding trespass-zone (ZTrespassingRuleEntity) nav nodes for your current outfit` while trying to reach parts of the dock / loading ramp; `allow_trespass:true` gave routes the agent could walk without losing SA. Reviewer couldn't tell whether zone data was wrong or the route really crossed restricted nodes; wants clearer info about the exact blocking node/segment.
 
 ### C-19 — Stealth detours unintuitive
-- **Severity:** Medium · **Status:** OPEN · **By:** astra 6.3 (Bug 14)
+- **Severity:** Medium · **Status:** FIXED · **By:** astra 6.3 (Bug 14)
 - **Symptom:** heading to the yacht after the garage, the stealth route turned back toward the garage gate; reviewer cancelled and used an intermediate destination. Ask: cost breakdown (distance, exposure, trespass, obstacle penalties) in the report or warnings when a big detour is chosen.
 
 ### C-20 — Slow first `get_situation`
-- **Severity:** Low · **Status:** OPEN · **By:** astra 6.3 (Bug 25)
+- **Severity:** Low · **Status:** FIXED · **By:** astra 6.3 (Bug 25)
 - **Symptom:** first `get_situation` ~4.2 s, slower around outfit changes (probably the first exact-zone labelling of all nav nodes + HUD scan). Ask: readiness indicator / reduce first-call cost.
 
 ### C-21 — Untranslated item titles
@@ -177,7 +198,7 @@ Still open / next: C-04 real SA indicator RE, C-05 door traversal, C-07 failed-w
 - **Symptom:** `John Doe | Fix me! | 0,0,-50` and `Jane Doe | NoName | 0,0,-50` clutter actor lists. Exclude by default; add `include_inactive`.
 
 ### C-23 — `list_actions` naming / missing positions
-- **Severity:** Low · **Status:** PARTIAL · **By:** astra 6.3 (Bug 19)
+- **Severity:** Low · **Status:** FIXED · **By:** astra 6.3 (Bug 19)
 - **Symptom:** many entries named just `closedoor Press Button`, `opendoor Press Button`, `use Press Button`, `pickup Press Button`, `clothbundle`; some entries had no top-level position (broke the agent's helper). Wanted semantic names (e.g. "Crew disguise" instead of `clothbundle`).
 
 ### C-24 — Higher-level helper requests (feature)

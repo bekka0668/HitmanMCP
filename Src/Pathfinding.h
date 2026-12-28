@@ -17,6 +17,10 @@ namespace Pathfinding {
         bool m_LineOfSight = true;       // occlusion raycasts: walls/cover block vision cones
         float m_ExposureScale = 1.0f;    // node cost = distance * (1 + risk * scale)
         std::string m_OutfitKey;         // current outfit kit id (for learned trespass nodes)
+        // Nav nodes near these points are avoided (except goal nodes) - used to route around
+        // waypoints where the walk controller recently got stuck (crates, stair corners...).
+        std::vector<SVector3> m_AvoidPoints;
+        float m_AvoidRadius = 1.0f;
     };
 
     struct StealthReport {
@@ -31,15 +35,39 @@ namespace Pathfinding {
         float m_MaxNodeRisk = 0.0f;
         float m_PathLength = 0.0f;
         float m_AddedCost = 0.0f;         // weighted cost - path length
+        float m_PlainPathLength = 0.0f;   // shortest path length ignoring stealth/trespass cost
+        float m_DetourDistance = 0.0f;    // m_PathLength - m_PlainPathLength
+        float m_DetourRatio = 1.0f;       // m_PathLength / m_PlainPathLength
+        int m_AvoidedTrespassEdges = 0;   // edges skipped because they enter restricted nodes
+        int m_AvoidedStuckNodes = 0;      // nav nodes skipped due to m_AvoidPoints
         int m_KnownRestrictedNodes = 0;   // restricted nodes for this outfit (exact zones when available)
         int m_KnownLegalNodes = 0;
         bool m_TrespassExact = false;     // labels come from the game's ZTrespassingRuleEntity zones
+        bool m_TrespassExactBuilding = false; // exact zone map is being built (learned fallback used now)
         std::string m_TrespassSource = "learned"; // exact_zones / learned
         bool m_BlockedByTrespass = false; // no route without crossing a known restricted node
+        SVector3 m_BlockedNodePos{};
+        bool m_HasBlockedNodePos = false;
         std::string m_TopObserver;        // highest-risk observer on the chosen route
         float m_TopObserverRisk = 0.0f;
         std::vector<std::string> m_Warnings;
     };
+
+    // Per-actor observer exposure for get_area_intel / live state (C-25/C-26).
+    struct ObserverExposure {
+        std::string m_Name;
+        SVector3 m_Position{};
+        SVector3 m_Forward{};
+        float m_Range = 0.0f;
+        float m_HalfFovDeg = 0.0f;
+        bool m_Guard = false;
+        bool m_Enforcer = false;
+        bool m_InCone = false;      // inside cone and (if line-of-sight enabled) not occluded
+        bool m_BeenOccluded = false; // inside cone but blocked by geometry
+        float m_Distance = 0.0f;
+        float m_Risk = 0.0f;
+    };
+    std::vector<ObserverExposure> EvaluateObservers(const SVector3& p_Position, bool p_LineOfSight = true);
 
     struct ExposureInfo {
         float m_Risk = 0.0f;
@@ -59,6 +87,7 @@ namespace Pathfinding {
         int m_TotalNodes = 0;
         bool m_ExactAvailable = false;   // game's ZTrespassingRuleEntity zone evaluation is available
         bool m_ExactUsed = false;        // counts below came from the exact zone evaluation
+        bool m_ExactBuilding = false;    // exact map is currently being prefetched
         int m_ExactLegalNodes = 0;
         int m_ExactRestrictedNodes = 0;
     };
@@ -107,4 +136,8 @@ namespace Pathfinding {
     void LearnTrespassAt(const SVector3& p_Position, bool p_Restricted, const std::string& p_OutfitKey, float p_Radius = 2.5f);
     TrespassSummary GetTrespassSummary(const std::string& p_OutfitKey);
     void ClearTrespassMemory();
+    // Force-build the exact zone map for the current grid + outfit now (parallelized, with
+    // an on-disk cache per scene/outfit). Called after outfit changes to move the cost out
+    // of the next get_situation; returns true when the exact map is ready.
+    bool PrefetchExactTrespassMap(const std::string& p_OutfitKey);
 }

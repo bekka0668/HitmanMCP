@@ -254,15 +254,18 @@ these rules in the MCP `initialize` instructions and exposes the full text via `
   remembered after death) + `targets_summary` (`total`, `alive`, `unconscious`, `dead`,
   `all_down`); `objectives` (live list); `alerts` (same as `get_situation.alerts`, incl. exact
   `hud_status`); `rating`; `run`.
-- **`rating`** (Silent Assassin heuristic): `rating` = `clean_so_far` / `at_risk` /
-  `silent_assassin_likely` (all objectives done, no violations observed) /
-  `silent_assassin_lost`; `violations` = `non_target_killed`, `body_found`,
-  `alarms_or_combat`, `spotted_or_compromised`; `warnings` = `noise_or_crime_noticed`. It comes
-  from the mod's per-mission ledger (actor alive -> dead/pacified transitions, alert flags, HUD
-  status states seen), updated on every `get_situation` / `get_area_intel` /
-  `get_mission_status` call and reset when the mission scene (re)loads. The game's own rating /
-  SA readout is not read on this build - finish the mission and look at the results screen for
-  the official rating.
+- **`rating`** (game HUD indicator + fallback heuristic): when available `rating_source` is
+  `game_hud_indicator` and `rating.game_indicator.eligible` is the game's own HUD Silent
+  Assassin indicator (`ZHUDSilentAssassinOptionController.eligible`, also exposed at
+  `get_situation.silent_assassin`). If `eligible` is false SA is lost now; if true it stays
+  possible. `rating` still reports `clean_so_far` / `at_risk` / `silent_assassin_likely` /
+  `silent_assassin_lost`; while the indicator is still scanning (first ~1-3 s) a heuristic is
+  used: `violations` = `non_target_killed`, `body_found`, `alarms_or_combat`,
+  `spotted_or_compromised`; `warnings` = `searching_or_investigating_seen`,
+  `noise_or_crime_noticed`. Knockouts are recorded as knockouts, never kills;
+  `searching` alone is only a warning. The ledger resets on mission start / save load /
+  scene unload (watched every frame) and increments `run.attempt_id`. Finish the mission and
+  look at the results screen for the official score.
 - **`run`** (end-of-mission summary): `elapsed_ms`, `observations`, `objectives`, `targets`,
   `non_target_kills` / `non_target_knockouts` (+ names), `targets_killed_names` /
   `targets_pacified_names`, `bodies_found_seen`, `alerts_seen` (`trespassing`,
@@ -314,6 +317,30 @@ these rules in the MCP `initialize` instructions and exposes the full text via `
   `R` reload, `Tab` inventory.
 - While a popup/menu is open the game is paused and gameplay keys do nothing - press
   `Enter`/`Esc` as the prompt says.
+- Helpers: `follow_actor {actor_name|actor_id, distance?, run?}` approaches/follows an NPC in
+  a straight line (async); `interact_with_current_prompt {max_distance?}` presses the key for
+  the current prompt candidate (F/T/B/Q/E, G held for Dump, G then Enter for Unlock);
+  `walk_to_xyz {stop_when:"interaction_available"|"pickup_available"}` stops early when the
+  prompt is in front; `pick_up_item` verifies the focused prompt belongs to the target
+  (`verify_prompt`, default true).
+- Playstyle: `set_playstyle {mode:"legit"}` blocks cheat tools for the session
+  (`teleport_player`/`teleport_actor`/`kill_actor`/`revive_actor`/`set_disguise`/
+  `set_player_invincible`/`subdue_actor{teleport:true}`/`teleport_if_stuck`);
+  `get_state.playstyle` shows the mode.
+- Screenshots: `screenshot {format:"jpeg", width:960, quality:70}` resizes; `crop:[x,y,w,h]`
+  crops; `hide_overlay:true` suppresses the in-game MCP Requests feed for the capture (deferred
+  ~2 frames).
+- `get_state` adds `menu` (paused/in_gameplay/stage + `open_overlay_guess`), `playstyle`,
+  `attempt` (attempt_id / reset reason) and with `include_saves:true` a newest-first list of
+  local AutoSave*/QuickSave* slots (timestamps + sizes).
+- `get_situation.player.live` reports stance/crouch, movement, dragging body, current job;
+  `alerts.attention` exposes live detection meters; nearby items have `in_reach`.
+  `get_area_intel.witnesses` adds `active_observers`, `approaching_enforcers`,
+  `estimated_safe_window_seconds`, `safe_to` heuristic flags.
+- `plan_path`/walk stealth reports include detour breakdown (`plain_path_length`,
+  `detour_distance`, `detour_ratio`, `avoided_trespass_edges`, `avoided_stuck_nodes`);
+  walks remember stuck waypoints and route around them on re-plan; `blocked_by_trespass`
+  includes `blocked_node_position`.
 
 ## Input, focus and safety
 

@@ -794,6 +794,74 @@ namespace ReflectionTools {
         }
     }
 
+    bool TryReadBoolProperty(const ZEntityRef& p_Entity, const char* p_PropertyName, bool& p_Out) {
+        if (!p_Entity || !p_PropertyName) {
+            return false;
+        }
+        ZEntityType* s_Type = p_Entity->GetType();
+        if (!s_Type || !s_Type->m_pPropertyData) {
+            return false;
+        }
+        for (const SPropertyData& s_Prop : *s_Type->m_pPropertyData) {
+            const SNamedPropertyInfo* s_Info = s_Prop.GetPropertyInfo();
+            if (!s_Info || !s_Info->m_pszPropertyName || std::strcmp(s_Info->m_pszPropertyName, p_PropertyName) != 0) {
+                continue;
+            }
+            std::string s_Name;
+            nlohmann::json s_Value;
+            if (!ReadEntityProperty(p_Entity, s_Prop, s_Name, s_Value) || !s_Value.is_boolean()) {
+                return false;
+            }
+            p_Out = s_Value.get<bool>();
+            return true;
+        }
+        return false;
+    }
+
+    nlohmann::json DescribeEntityRef(const ZEntityRef& p_Entity, const int p_MaxProps) {
+        if (!p_Entity) {
+            return nullptr;
+        }
+        nlohmann::json s_Json = {
+            { "id", std::to_string(GetEntityId(p_Entity)) },
+            { "type", GetEntityTypeName(p_Entity) },
+            { "interfaces", GetEntityInterfaces(p_Entity) }
+        };
+        SVector3 s_Position{};
+        if (GetEntityPosition(p_Entity, s_Position)) {
+            s_Json["position"] = Vec3Json(s_Position);
+        }
+        nlohmann::json s_Properties = nlohmann::json::object();
+        if (ZEntityType* s_Type = p_Entity->GetType()) {
+            if (s_Type->m_pPropertyData) {
+                int s_Count = 0;
+                for (const SPropertyData& s_Prop : *s_Type->m_pPropertyData) {
+                    if (s_Count >= p_MaxProps) {
+                        break;
+                    }
+                    std::string s_Name;
+                    nlohmann::json s_Value;
+                    if (!ReadEntityProperty(p_Entity, s_Prop, s_Name, s_Value)) {
+                        continue;
+                    }
+                    if (s_Properties.contains(s_Name)) {
+                        s_Name += "#" + std::to_string(s_Prop.m_nPropertyID);
+                    }
+                    const SNamedPropertyInfo* s_Info = s_Prop.GetPropertyInfo();
+                    const std::string s_TypeName = (s_Info && s_Info->m_propertyInfo.m_Type && s_Info->m_propertyInfo.m_Type->GetTypeInfo() &&
+                        s_Info->m_propertyInfo.m_Type->GetTypeInfo()->pszTypeName) ? s_Info->m_propertyInfo.m_Type->GetTypeInfo()->pszTypeName : "unknown";
+                    s_Properties[s_Name] = {
+                        { "type", s_TypeName },
+                        { "value", std::move(s_Value) }
+                    };
+                    ++s_Count;
+                }
+            }
+        }
+        s_Json["properties"] = std::move(s_Properties);
+        return s_Json;
+    }
+
     bool ReadEntityProperty(const ZEntityRef& p_Entity, const SPropertyData& p_Property, std::string& p_Name, nlohmann::json& p_Value) {
         if (!p_Entity || !Globals::MemoryManager || !*Globals::MemoryManager) {
             return false;

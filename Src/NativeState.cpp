@@ -27,6 +27,15 @@ namespace {
     constexpr size_t c_HudConverterStateOffset = 0x34;          // int status line state (1..22)
     constexpr uint32_t c_HudConverterValidateSize = 0x38;
 
+    // ZHUDSilentAssassinOptionController (HUD Silent Assassin eligibility tracker).
+    // Object layout on HITMAN 3 3.300.1.0: [0x00] = vtable 0x141ebef78, [0x38] = vtable
+    // 0x141ebef40, [0x40..0x43] = component booleans, [0x58] = live eligible bool.
+    constexpr uint32_t c_SaControllerVtableRva = 0x1EBEF78;
+    constexpr uint32_t c_SaControllerVtable2Rva = 0x1EBEF40;
+    constexpr size_t c_SaControllerEligibleOffset = 0x58;
+    constexpr size_t c_SaControllerFlagsOffset = 0x40;
+    constexpr uint32_t c_SaControllerValidateSize = 0x60;
+
     uintptr_t ModuleBase() {
         static const uintptr_t s_Base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
         return s_Base;
@@ -189,6 +198,121 @@ namespace {
             s_State >= 0 && s_State <= 22;
     }
 
+    // ---------------------------------------------------------------------
+    // Silent Assassin HUD indicator (ZHUDSilentAssassinOptionController)
+    // ---------------------------------------------------------------------
+    std::atomic<uintptr_t> g_SaController{ 0 };
+    std::atomic<bool> g_SaScanRunning{ false };
+    std::atomic<uint64_t> g_SaScanAttemptAt{ 0 };
+    std::atomic<uint32_t> g_SaScanGeneration{ 0 };
+
+    bool ValidateSaControllerRemote(const HANDLE p_Process, const uintptr_t p_Object) {
+        uint8_t s_Bytes[c_SaControllerValidateSize]{};
+        SIZE_T s_Got = 0;
+        if (!ReadProcessMemory(p_Process, reinterpret_cast<LPCVOID>(p_Object), s_Bytes, sizeof(s_Bytes), &s_Got) || s_Got != sizeof(s_Bytes)) {
+            return false;
+        }
+        uint64_t s_Vtable = 0;
+        uint64_t s_Vtable2 = 0;
+        std::memcpy(&s_Vtable, s_Bytes + 0x00, sizeof(s_Vtable));
+        std::memcpy(&s_Vtable2, s_Bytes + 0x38, sizeof(s_Vtable2));
+        const uintptr_t s_Base = ModuleBase();
+        if (s_Vtable != s_Base + c_SaControllerVtableRva || s_Vtable2 != s_Base + c_SaControllerVtable2Rva) {
+            return false;
+        }
+        return s_Bytes[c_SaControllerEligibleOffset] <= 1 && s_Bytes[c_SaControllerFlagsOffset] <= 1;
+    }
+
+    void StartSaControllerScan() {
+        bool s_Expected = false;
+        if (!g_SaScanRunning.compare_exchange_strong(s_Expected, true)) {
+            return;
+        }
+        const uint64_t s_Now = GetTickCount64();
+        g_SaScanAttemptAt.store(s_Now);
+        const uintptr_t s_Target = ModuleBase() + c_SaControllerVtableRva;
+        const uint32_t s_Generation = g_SaScanGeneration.fetch_add(1) + 1;
+
+        std::thread([s_Target, s_Generation, s_Process = GetCurrentProcess()]() {
+            constexpr SIZE_T c_ChunkBytes = 2 * 1024 * 1024;
+            std::vector<uint8_t> s_Buffer(c_ChunkBytes);
+            uintptr_t s_Found = 0;
+            const uintptr_t s_Windows[2][2] = {
+                { 0x20000000ull, 0x40000000ull },
+                { 0x10000ull, 0x7FFFFFFF0000ull }
+            };
+            for (int s_Window = 0; s_Window < 2 && s_Found == 0; ++s_Window) {
+                if (g_SaScanGeneration.load() != s_Generation) {
+                    break;
+                }
+                MEMORY_BASIC_INFORMATION s_Info{};
+                uintptr_t s_Address = s_Windows[s_Window][0];
+                const uintptr_t s_Limit = s_Windows[s_Window][1];
+                while (s_Address < s_Limit && s_Found == 0) {
+                    if (g_SaScanGeneration.load() != s_Generation) {
+                        break;
+                    }
+                    if (VirtualQueryEx(s_Process, reinterpret_cast<LPCVOID>(s_Address), &s_Info, sizeof(s_Info)) == 0) {
+                        break;
+                    }
+                    const uintptr_t s_RegionBase = reinterpret_cast<uintptr_t>(s_Info.BaseAddress);
+                    const uintptr_t s_RegionEnd = s_RegionBase + s_Info.RegionSize;
+                    const DWORD s_Protect = s_Info.Protect & 0xFF;
+                    const bool s_Scanable = s_Info.State == MEM_COMMIT && s_Info.Type == MEM_PRIVATE &&
+                        (s_Info.Protect & PAGE_GUARD) == 0 &&
+                        (s_Protect == PAGE_READWRITE || s_Protect == PAGE_WRITECOPY ||
+                         s_Protect == PAGE_EXECUTE_READWRITE || s_Protect == PAGE_EXECUTE_WRITECOPY);
+                    if (s_Scanable && !(s_Window == 1 && s_RegionEnd > 0x20000000ull && s_RegionBase < 0x40000000ull) &&
+                        s_Info.RegionSize <= 0x40000000ull) {
+                        uintptr_t s_Offset = 0;
+                        const uintptr_t s_Size = s_RegionEnd - s_RegionBase;
+                        while (s_Offset < s_Size && s_Found == 0) {
+                            const SIZE_T s_ToRead = static_cast<SIZE_T>((std::min)(static_cast<uintptr_t>(c_ChunkBytes), s_Size - s_Offset));
+                            SIZE_T s_Read = 0;
+                            if (!ReadProcessMemory(s_Process, reinterpret_cast<LPCVOID>(s_RegionBase + s_Offset), s_Buffer.data(), s_ToRead, &s_Read) || s_Read < 8) {
+                                s_Offset += s_ToRead;
+                                continue;
+                            }
+                            for (size_t s_I = 0; s_I + 8 <= s_Read; s_I += 8) {
+                                uintptr_t s_Value = 0;
+                                std::memcpy(&s_Value, s_Buffer.data() + s_I, sizeof(s_Value));
+                                if (s_Value == s_Target) {
+                                    const uintptr_t s_Candidate = s_RegionBase + s_Offset + s_I;
+                                    if (ValidateSaControllerRemote(s_Process, s_Candidate)) {
+                                        g_SaController.store(s_Candidate);
+                                        s_Found = s_Candidate;
+                                        break;
+                                    }
+                                }
+                            }
+                            s_Offset += s_Read;
+                        }
+                    }
+                    if (s_RegionEnd <= s_Address) {
+                        break;
+                    }
+                    s_Address = s_RegionEnd;
+                }
+            }
+            g_SaScanRunning.store(false);
+        }).detach();
+    }
+
+    bool ValidateSaControllerLocal(const uintptr_t p_Object) {
+        if (p_Object == 0 || !IsReadable(reinterpret_cast<const void*>(p_Object), c_SaControllerValidateSize)) {
+            return false;
+        }
+        const auto* s_Bytes = reinterpret_cast<const uint8_t*>(p_Object);
+        uint64_t s_Vtable = 0;
+        uint64_t s_Vtable2 = 0;
+        std::memcpy(&s_Vtable, s_Bytes + 0x00, sizeof(s_Vtable));
+        std::memcpy(&s_Vtable2, s_Bytes + 0x38, sizeof(s_Vtable2));
+        const uintptr_t s_Base = ModuleBase();
+        return s_Vtable == s_Base + c_SaControllerVtableRva &&
+            s_Vtable2 == s_Base + c_SaControllerVtable2Rva &&
+            s_Bytes[c_SaControllerEligibleOffset] <= 1 && s_Bytes[c_SaControllerFlagsOffset] <= 1;
+    }
+
     struct HudTextEntry {
         const char* m_Key;
         const char* m_Text;
@@ -295,6 +419,57 @@ namespace NativeState {
         return s_Info;
     }
 
+    SilentAssassinInfo GetSilentAssassinStatus() {
+        SilentAssassinInfo s_Info;
+        uintptr_t s_Object = g_SaController.load();
+        if (s_Object != 0 && !ValidateSaControllerLocal(s_Object)) {
+            g_SaController.store(0);
+            s_Object = 0;
+        }
+        if (s_Object == 0) {
+            const uint64_t s_Now = GetTickCount64();
+            const uint64_t s_LastAttempt = g_SaScanAttemptAt.load();
+            if (!g_SaScanRunning.load() && (s_LastAttempt == 0 || s_Now - s_LastAttempt >= 1500) &&
+                Globals::Hitman5Module && Globals::Hitman5Module->m_pEntitySceneContext &&
+                Globals::Hitman5Module->m_pEntitySceneContext->m_LoadingStage == ESceneLoadingStage::eLoading_ScenePlaying) {
+                StartSaControllerScan();
+            }
+            return s_Info;
+        }
+        const auto* s_Bytes = reinterpret_cast<const uint8_t*>(s_Object);
+        const int s_Flags = (s_Bytes[c_SaControllerFlagsOffset] != 0 ? 1 : 0) |
+            (s_Bytes[c_SaControllerFlagsOffset + 1] != 0 ? 2 : 0) |
+            (s_Bytes[c_SaControllerFlagsOffset + 2] != 0 ? 4 : 0) |
+            (s_Bytes[c_SaControllerFlagsOffset + 3] != 0 ? 8 : 0);
+        s_Info.m_Available = true;
+        s_Info.m_Eligible = s_Bytes[c_SaControllerEligibleOffset] != 0;
+        s_Info.m_RecordingDestroyed = (s_Flags & 1) != 0;
+        s_Info.m_KilledTargetsSignal = (s_Flags & 2) != 0;
+        s_Info.m_ViolationFlag = (s_Flags & 4) != 0;
+        s_Info.m_ModeOk = (s_Flags & 8) != 0;
+        s_Info.m_RawFlags = s_Flags;
+        return s_Info;
+    }
+
+    nlohmann::json GetSilentAssassinJson() {
+        const SilentAssassinInfo s_Info = GetSilentAssassinStatus();
+        nlohmann::json s_Json = {
+            { "available", s_Info.m_Available },
+            { "source", s_Info.m_Available ? "hud_sa_indicator" : "scanning" }
+        };
+        if (s_Info.m_Available) {
+            s_Json["eligible"] = s_Info.m_Eligible;
+            s_Json["silent_assassin_eligible"] = s_Info.m_Eligible;
+            s_Json["violation_flag"] = s_Info.m_ViolationFlag;
+            s_Json["recording_destroyed"] = s_Info.m_RecordingDestroyed;
+            s_Json["killed_targets_signal"] = s_Info.m_KilledTargetsSignal;
+            s_Json["mode_ok"] = s_Info.m_ModeOk;
+            s_Json["raw_flags"] = s_Info.m_RawFlags;
+            s_Json["note"] = "Live game HUD indicator (ZHUDSilentAssassinOptionController.eligible): this is the game's own on/off state for Silent Assassin eligibility, not a heuristic.";
+        }
+        return s_Json;
+    }
+
     nlohmann::json GetHudStatusJson() {
         const HudStatusInfo s_Info = GetHudStatus();
         nlohmann::json s_Json = {
@@ -348,5 +523,7 @@ namespace NativeState {
     void Shutdown() {
         g_HudScanGeneration.fetch_add(1);
         g_HudConverter.store(0);
+        g_SaScanGeneration.fetch_add(1);
+        g_SaController.store(0);
     }
 }

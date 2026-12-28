@@ -256,6 +256,10 @@ void HitmanMCP::CancelPendingCalls(const char* p_Reason) {
         std::lock_guard s_Lock(m_QueueMutex);
         m_ShuttingDown = true;
         s_Calls.swap(m_PendingCalls);
+        for (auto& s_Deferred : m_DeferredCalls) {
+            s_Calls.push_back(std::move(s_Deferred));
+        }
+        m_DeferredCalls.clear();
     }
 
     for (const auto& s_Call : s_Calls) {
@@ -282,6 +286,10 @@ McpToolResult HitmanMCP::CallTool(const std::string& p_Name, const nlohmann::jso
     s_Call->Function = [s_Name = p_Name, s_Arguments = p_Arguments]() {
         return GameTools::Call(s_Name, s_Arguments);
     };
+    // Screenshot with hide_overlay=true is deferred by two frames so OnDrawUI can skip the
+    // in-game "MCP Requests" overlay and the capture sees the clean frame underneath.
+    s_Call->m_HideOverlay = p_Name == "screenshot" && p_Arguments.is_object() &&
+        p_Arguments.contains("hide_overlay") && p_Arguments["hide_overlay"].is_boolean() && p_Arguments["hide_overlay"].get<bool>();
 
     std::future<McpToolResult> s_Future = s_Call->Promise.get_future();
 
@@ -368,17 +376,10 @@ void HitmanMCP::OnFrameUpdate(const SGameUpdateEvent& p_Event) {
         // Automation errors must never break the frame update / tool queue.
     }
 
-    std::deque<std::shared_ptr<PendingCall>> s_Calls;
-    {
-        std::lock_guard s_Lock(m_QueueMutex);
-        s_Calls.swap(m_PendingCalls);
-    }
-
-    for (const auto& s_Call : s_Calls) {
+    const auto s_ExecuteCall = [](const std::shared_ptr<PendingCall>& s_Call) {
         if (!s_Call || s_Call->Cancelled.load(std::memory_order_acquire)) {
-            continue;
+            return;
         }
-
         McpToolResult s_Result;
         try {
             if (s_Call->Function) {
@@ -405,13 +406,54 @@ void HitmanMCP::OnFrameUpdate(const SGameUpdateEvent& p_Event) {
             };
             McpLog::Error("Unknown exception while executing queued tool call.");
         }
-
         try {
             s_Call->Promise.set_value(std::move(s_Result));
         }
         catch (...) {
             // Future may have been abandoned after a timeout; ignore.
         }
+    };
+
+    // Deferred overlay-free screenshots: the overlay is suppressed for ~400 ms; after
+    // ~140 ms (several rendered frames without the overlay) capture the clean frame.
+    {
+        const uint64_t s_Now = GetTickCount64();
+        for (auto s_It = m_DeferredCalls.begin(); s_It != m_DeferredCalls.end();) {
+            const std::shared_ptr<PendingCall>& s_Call = *s_It;
+            if (!s_Call || s_Call->Cancelled.load(std::memory_order_acquire)) {
+                s_It = m_DeferredCalls.erase(s_It);
+                continue;
+            }
+            const uint64_t s_Elapsed = s_Call->m_QueuedAt != 0 && s_Now >= s_Call->m_QueuedAt ? s_Now - s_Call->m_QueuedAt : 0;
+            const bool s_Ready = s_Elapsed >= 140;
+            const bool s_TimedOut = s_Elapsed >= 1200;
+            if (s_Ready || s_TimedOut) {
+                s_ExecuteCall(s_Call);
+                s_It = m_DeferredCalls.erase(s_It);
+                continue;
+            }
+            ++s_It;
+        }
+    }
+
+    std::deque<std::shared_ptr<PendingCall>> s_Calls;
+    {
+        std::lock_guard s_Lock(m_QueueMutex);
+        s_Calls.swap(m_PendingCalls);
+    }
+
+    for (const auto& s_Call : s_Calls) {
+        if (!s_Call || s_Call->Cancelled.load(std::memory_order_acquire)) {
+            continue;
+        }
+        if (s_Call->m_HideOverlay) {
+            const uint64_t s_Now = GetTickCount64();
+            s_Call->m_QueuedAt = s_Now;
+            m_SuppressOverlayUntilMs.store(s_Now + 450, std::memory_order_release);
+            m_DeferredCalls.push_back(s_Call);
+            continue;
+        }
+        s_ExecuteCall(s_Call);
     }
 }
 
@@ -598,12 +640,13 @@ void HitmanMCP::DrawRequestWindow() {
 }
 
 void HitmanMCP::OnDrawUI(const bool p_HasFocus) {
+    const bool s_SuppressRequestOverlay = GetTickCount64() < m_SuppressOverlayUntilMs.load(std::memory_order_acquire);
     if (!p_HasFocus) {
         // SDK overlay is closed/unfocused (top bar hidden; game keeps input and the SDK
         // draws ImGui dimmed at 30% alpha). Like the FreeCam mod's controls window, the
         // MCP Requests feed stays on screen as a non-interactive transparent overlay so it
         // can be shown on stream without the SDK menu. Disable with request_window_overlay=false.
-        if (m_ShowRequestWindow && m_RequestWindowOverlay) {
+        if (m_ShowRequestWindow && m_RequestWindowOverlay && !s_SuppressRequestOverlay) {
             DrawRequestWindow();
         }
         return;
@@ -652,7 +695,7 @@ void HitmanMCP::OnDrawUI(const bool p_HasFocus) {
         ImGui::PopFont();
     }
 
-    if (m_ShowRequestWindow) {
+    if (m_ShowRequestWindow && !s_SuppressRequestOverlay) {
         DrawRequestWindow();
     }
 }

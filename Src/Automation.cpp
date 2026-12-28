@@ -85,7 +85,8 @@ namespace {
         PickUp,
         TakeDisguise,
         DragBody,
-        DumpBody
+        DumpBody,
+        FollowActor
     };
 
     const char* StepTypeName(const StepType p_Type) {
@@ -104,6 +105,7 @@ namespace {
             case StepType::TakeDisguise: return "take_disguise";
             case StepType::DragBody: return "drag_body";
             case StepType::DumpBody: return "dump_body";
+            case StepType::FollowActor: return "follow_actor";
             default: return "unknown";
         }
     }
@@ -175,6 +177,7 @@ namespace {
         bool m_OpenDoors = true;    // when blocked near a door, turn to it and press E, then re-plan
         std::string m_StopWhen;     // "" | "interaction_available" | "pickup_available"
         std::string m_StopTargetId; // optional item entity id for pickup_available
+        std::vector<SVector3> m_BlockedPoints; // waypoints where this walk recently got stuck (avoided on re-plan)
 
         // Interaction steps (pickup / take_disguise / drag_body / dump_body)
         std::string m_InteractId;       // item entity id (decimal) or actor id (decimal)
@@ -182,6 +185,7 @@ namespace {
         float m_Reach = 3.0f;           // max distance to the target before giving up
         int m_MaxTries = 4;
         bool m_VerifyPrompt = true;     // pickup: check the focused prompt belongs to the target before pressing F
+        float m_FollowDistance = 4.0f;  // follow_actor: stop once within this horizontal distance
     };
 
     struct StepState {
@@ -600,6 +604,17 @@ namespace {
             s_Step.m_TimeoutMs = ToolArgs::ClampedInt(p_Obj, "timeout_ms", 5000, 100, 120000);
             return s_Step;
         }
+        if (s_Type == "follow_actor") {
+            s_Step.m_Type = StepType::FollowActor;
+            s_Step.m_Target = ParseTarget(p_Obj, true);
+            s_Step.m_FollowDistance = static_cast<float>(ToolArgs::Number(p_Obj, "distance", false, 4.0));
+            if (!(s_Step.m_FollowDistance >= 0.5f && s_Step.m_FollowDistance <= 40.0f)) {
+                throw ToolArgs::Error("Argument 'distance' must be between 0.5 and 40 metres.");
+            }
+            s_Step.m_Run = ToolArgs::Bool(p_Obj, "run", false, false);
+            s_Step.m_TimeoutMs = ToolArgs::ClampedInt(p_Obj, "timeout_ms", 20000, 100, 600000);
+            return s_Step;
+        }
         if (s_Type == "shoot") {
             s_Step.m_Type = StepType::Shoot;
             s_Step.m_Target = ParseTarget(p_Obj, false);
@@ -858,6 +873,8 @@ namespace {
         s_Options.m_LineOfSight = p_Step.m_LineOfSight;
         s_Options.m_OutfitKey = p_OutfitKey;
         s_Options.m_ExposureScale = 1.0f;
+        s_Options.m_AvoidPoints = p_Step.m_BlockedPoints;
+        s_Options.m_AvoidRadius = 1.0f;
         return s_Options;
     }
 
@@ -876,6 +893,11 @@ namespace {
             { "observers_considered", s_Report.m_ObserversConsidered },
             { "path_length", s_Report.m_PathLength },
             { "added_cost", s_Report.m_AddedCost },
+            { "plain_path_length", s_Report.m_PlainPathLength },
+            { "detour_distance", s_Report.m_DetourDistance },
+            { "detour_ratio", s_Report.m_DetourRatio },
+            { "avoided_trespass_edges", s_Report.m_AvoidedTrespassEdges },
+            { "avoided_stuck_nodes", s_Report.m_AvoidedStuckNodes },
             { "known_legal_nodes", s_Report.m_KnownLegalNodes },
             { "known_restricted_nodes", s_Report.m_KnownRestrictedNodes },
             { "trespass_source", s_Report.m_TrespassSource },
@@ -887,6 +909,9 @@ namespace {
         if (!s_Report.m_TopObserver.empty()) {
             s_Json["top_observer"] = s_Report.m_TopObserver;
             s_Json["top_observer_risk"] = s_Report.m_TopObserverRisk;
+        }
+        if (s_Report.m_HasBlockedNodePos) {
+            s_Json["blocked_node_position"] = { { "x", s_Report.m_BlockedNodePos.x }, { "y", s_Report.m_BlockedNodePos.y }, { "z", s_Report.m_BlockedNodePos.z } };
         }
         if (!s_Report.m_Warnings.empty()) {
             s_Json["warnings"] = s_Report.m_Warnings;
@@ -1010,7 +1035,17 @@ namespace {
                 const uint64_t s_PathStart = GetTickCount64();
                 const Pathfinding::StealthOptions s_Options = MakeStealthOptions(p_Step, GameplayTools::GetPlayerOutfitKey());
                 if (!Pathfinding::FindPath(s_Position, SVector3(p_Step.m_Tx, p_Step.m_Ty, p_Step.m_Tz), s_Path, &s_PathError, &s_Options, &s_Report)) {
-                    return Fail("Pathfinding failed: " + s_PathError);
+                    if (!p_Step.m_BlockedPoints.empty()) {
+                        // Blocked waypoint avoidance left no route -> retry without it.
+                        p_Step.m_BlockedPoints.clear();
+                        const Pathfinding::StealthOptions s_FallbackOptions = MakeStealthOptions(p_Step, GameplayTools::GetPlayerOutfitKey());
+                        if (!Pathfinding::FindPath(s_Position, SVector3(p_Step.m_Tx, p_Step.m_Ty, p_Step.m_Tz), s_Path, &s_PathError, &s_FallbackOptions, &s_Report)) {
+                            return Fail("Pathfinding failed: " + s_PathError);
+                        }
+                    }
+                    else {
+                        return Fail("Pathfinding failed: " + s_PathError);
+                    }
                 }
                 p_State.m_PathPoints = std::move(s_Path);
                 p_State.m_PathIndex = 0;
@@ -1397,7 +1432,7 @@ namespace {
                 }
                 InputTools::InjectKeyTap("e", 160, true);
                 p_State.m_DoorPhase = 2;
-                p_State.m_DoorAt = p_Now + 950;
+                p_State.m_DoorAt = p_Now + 1400; // let the door/gate animation finish before re-planning
                 return Running();
             }
             if (p_State.m_DoorPhase == 2) {
@@ -1496,7 +1531,7 @@ namespace {
                         p_State.m_DoorPoint = SVector3(s_BestDoor->m_X, s_BestDoor->m_Y, s_BestDoor->m_Z);
                         p_State.m_LastDoorPoint = p_State.m_DoorPoint;
                         p_State.m_HasLastDoor = true;
-                        p_State.m_DoorCooldownUntil = p_Now + 5000;
+                        p_State.m_DoorCooldownUntil = p_Now + 20000; // never toggle the same door closed again shortly after
                         p_State.m_DoorPhase = 1;
                         p_State.m_DoorAt = p_Now;
                         ReleaseMoveKeys(p_State);
@@ -1506,6 +1541,22 @@ namespace {
                         p_State.m_BestDist = 1e9f;
                         p_State.m_BestAt = p_Now;
                         return Running();
+                    }
+                }
+                // Remember the waypoint we keep getting stuck on so the re-plan routes around
+                // it (crates / narrow corners / stair edges) instead of picking it again.
+                if (p_Step.m_UsePathfinding && !p_State.m_PathPoints.empty() && p_Step.m_BlockedPoints.size() < 8) {
+                    const size_t s_BlockedIdx = (std::min)(p_State.m_PathIndex, p_State.m_PathPoints.size() - 1);
+                    const SVector3 s_StuckWp = p_State.m_PathPoints[s_BlockedIdx];
+                    bool s_Dup = false;
+                    for (const SVector3& s_Old : p_Step.m_BlockedPoints) {
+                        if (std::hypot(s_Old.x - s_StuckWp.x, s_Old.y - s_StuckWp.y) < 0.5f && std::fabs(s_Old.z - s_StuckWp.z) < 1.0f) {
+                            s_Dup = true;
+                            break;
+                        }
+                    }
+                    if (!s_Dup) {
+                        p_Step.m_BlockedPoints.push_back(s_StuckWp);
                     }
                 }
                 ++p_State.m_StuckTries;
@@ -1881,6 +1932,8 @@ namespace {
         if (!s_NowOutfit.empty() && s_NowOutfit != p_State.m_OutfitBefore) {
             return Done({
                 { "changed", true },
+                { "verified", "outfit_key_changed" },
+                { "input_accepted", true },
                 { "from_outfit_key", p_State.m_OutfitBefore },
                 { "outfit_key", s_NowOutfit },
                 { "outfit", GameplayTools::GetPlayerOutfitJson() },
@@ -1966,7 +2019,7 @@ namespace {
             return Fail("Actor '" + ActorDisplayName(s_Actor) + "' is already hidden; there is no body to drag.");
         }
         if (s_Actor->m_bIsBeingDragged) {
-            nlohmann::json s_Done = { { "dragging", true }, { "actor_name", ActorDisplayName(s_Actor) } };
+            nlohmann::json s_Done = { { "dragging", true }, { "verified", "is_being_dragged" }, { "actor_name", ActorDisplayName(s_Actor) } };
             if (p_State.m_InteractPhase == 0) {
                 s_Done["already_dragging"] = true;
             }
@@ -2021,12 +2074,12 @@ namespace {
         // drag is already starting would DROP the body again.
         if (p_Now - p_State.m_InteractAt < 1500) {
             if (s_Actor->m_bIsBeingDragged) {
-                return Done({ { "dragging", true }, { "actor_name", ActorDisplayName(s_Actor) }, { "tries", p_State.m_InteractTries + 1 } });
+                return Done({ { "dragging", true }, { "verified", "is_being_dragged" }, { "actor_name", ActorDisplayName(s_Actor) }, { "tries", p_State.m_InteractTries + 1 } });
             }
             return Running();
         }
         if (s_Actor->m_bIsBeingDragged) {
-            return Done({ { "dragging", true }, { "actor_name", ActorDisplayName(s_Actor) }, { "tries", p_State.m_InteractTries + 1 } });
+            return Done({ { "dragging", true }, { "verified", "is_being_dragged" }, { "actor_name", ActorDisplayName(s_Actor) }, { "tries", p_State.m_InteractTries + 1 } });
         }
         ++p_State.m_InteractTries;
         if (p_State.m_InteractTries >= p_Step.m_MaxTries) {
@@ -2597,6 +2650,120 @@ namespace {
         }
     }
 
+    TickResult TickFollowActor(Step& p_Step, StepState& p_State, const uint64_t p_Now) {
+        if (p_State.m_Stage == 0) {
+            p_State.m_Stage = 1;
+            p_State.m_DeadlineAt = p_Now + static_cast<uint64_t>(p_Step.m_TimeoutMs);
+            p_State.m_AnchorPos = SVector3{};
+            p_State.m_AnchorAt = p_Now;
+            p_State.m_NextStuckCheck = p_Now + 900;
+            p_State.m_StuckTries = 0;
+            p_State.m_UnstickFrames = 0;
+        }
+        if (IsPaused()) {
+            return Fail(PausedMessage("following an actor cannot run right now"));
+        }
+        ZSpatialEntity* s_Spatial = nullptr;
+        SVector3 s_Position{};
+        if (!GetPlayerSpatial(s_Spatial, s_Position)) {
+            return Fail("No local player is available right now.");
+        }
+        SVector3 s_TargetPoint{};
+        if (!ResolveTarget(p_Step.m_Target, s_TargetPoint)) {
+            ReleaseMoveKeys(p_State);
+            return Fail("Follow target actor was not found (it may have despawned or died). Re-query with get_actors.");
+        }
+        const float s_Dx = s_TargetPoint.x - s_Position.x;
+        const float s_Dy = s_TargetPoint.y - s_Position.y;
+        const float s_Dist = std::hypot(s_Dx, s_Dy);
+        if (s_Dist <= p_Step.m_FollowDistance) {
+            ReleaseMoveKeys(p_State);
+            return Done({
+                { "reached", true },
+                { "distance", s_Dist },
+                { "follow_distance", p_Step.m_FollowDistance },
+                { "target_position", VecJson(s_TargetPoint) },
+                { "player_position", VecJson(s_Position) },
+                { "stuck_attempts", p_State.m_StuckTries }
+            });
+        }
+        if (!InputTools::EnsureForeground(true)) {
+            if (!InputTools::StealFocusEnabled()) {
+                return Fail("The HITMAN window is not in the foreground, so following cannot inject movement input. Call focus_game to bring the game to the front (if that is okay for the user), focus the game window yourself, or set steal_focus = true in hitmanmcp.ini.");
+            }
+            if (++p_State.m_ForegroundFails > 60) {
+                return Fail("The game window could not be brought to the foreground; cannot inject movement input.");
+            }
+            return Running();
+        }
+        p_State.m_ForegroundFails = 0;
+        if (p_State.m_UnstickFrames > 0) {
+            --p_State.m_UnstickFrames;
+            if (p_State.m_UnstickFrames == 0) {
+                ReleaseMoveKeys(p_State);
+                p_State.m_AnchorPos = s_Position;
+                p_State.m_AnchorAt = p_Now;
+                p_State.m_NextStuckCheck = p_Now + 900;
+            }
+            return Running();
+        }
+        if (p_Now >= p_State.m_NextStuckCheck) {
+            const float s_Moved = std::hypot(s_Position.x - p_State.m_AnchorPos.x, s_Position.y - p_State.m_AnchorPos.y);
+            if (p_State.m_WDown && s_Moved < 0.15f) {
+                ReleaseMoveKeys(p_State);
+                ++p_State.m_StuckTries;
+                if (p_State.m_StuckTries >= 4) {
+                    return Fail(
+                        "Stuck while following (" + FormatVec(s_Position) + "); target is " + std::to_string(s_Dist) +
+                        " m away. Something is blocking a straight-line follow (wall/crate/door/floor). Use walk_to_xyz to the target's position or cancel_action and route around manually."
+                    );
+                }
+                p_State.m_StrafeDir = (p_State.m_StuckTries % 2 == 1) ? 1 : -1;
+                InputTools::InjectKey("s", true);
+                p_State.m_BackDown = true;
+                InputTools::InjectKey(p_State.m_StrafeDir > 0 ? "d" : "a", true);
+                p_State.m_StrafeDown = true;
+                p_State.m_UnstickFrames = 26 + (std::min)(p_State.m_StuckTries, 2) * 10;
+                p_State.m_AnchorPos = s_Position;
+                p_State.m_AnchorAt = p_Now;
+                p_State.m_NextStuckCheck = p_Now + 900;
+                return Running();
+            }
+            p_State.m_AnchorPos = s_Position;
+            p_State.m_AnchorAt = p_Now;
+            p_State.m_NextStuckCheck = p_Now + 900;
+        }
+        CameraView s_Camera;
+        if (!GetCameraView(s_Camera)) {
+            return Fail("No active camera is available.");
+        }
+        const float s_Dt = FrameDeltaSeconds(p_State, p_Now);
+        UpdateSmoothCalibration(p_State, s_Camera, p_Now);
+        const float s_DesiredYaw = std::atan2f(s_Dy, s_Dx) * c_Rad2Deg;
+        const float s_YawError = WrapDeg(s_DesiredYaw - s_Camera.YawDeg);
+        constexpr float s_Tau = 0.055f;
+        constexpr float s_MaxSpeedDegPerSec = 420.0f;
+        const float s_Alpha = 1.0f - std::exp(-s_Dt / s_Tau);
+        const float s_MaxStep = s_MaxSpeedDegPerSec * s_Dt;
+        const float s_YawStep = ClampF(s_YawError * s_Alpha, -s_MaxStep, s_MaxStep);
+        InjectSmoothTurn(p_State, s_YawStep, 0.0f, 64);
+        if (!p_State.m_WDown) {
+            if (std::abs(s_YawError) <= 35.0f) {
+                InputTools::InjectKey("w", true);
+                p_State.m_WDown = true;
+            }
+        }
+        else if (std::abs(s_YawError) > 50.0f) {
+            InputTools::InjectKey("w", false);
+            p_State.m_WDown = false;
+        }
+        if (p_Step.m_Run && !p_State.m_ShiftDown) {
+            InputTools::InjectKey("shift", true);
+            p_State.m_ShiftDown = true;
+        }
+        return Running();
+    }
+
     TickResult TickSimpleStep(Step& p_Step, StepState& p_State, const uint64_t p_Now) {
         switch (p_Step.m_Type) {
             case StepType::Key: {
@@ -2962,6 +3129,7 @@ namespace Automation {
             case StepType::TakeDisguise: s_Result = TickTakeDisguise(s_Step, s_State, p_NowMs); break;
             case StepType::DragBody: s_Result = TickDragBody(s_Step, s_State, p_NowMs); break;
             case StepType::DumpBody: s_Result = TickDumpBody(s_Step, s_State, p_NowMs); break;
+            case StepType::FollowActor: s_Result = TickFollowActor(s_Step, s_State, p_NowMs); break;
             default: s_Result = TickSimpleStep(s_Step, s_State, p_NowMs); break;
         }
 
@@ -3052,12 +3220,21 @@ namespace Automation {
                 { "observers_considered", s_Report.m_ObserversConsidered },
                 { "path_length", s_Report.m_PathLength },
                 { "added_cost", s_Report.m_AddedCost },
+                { "plain_path_length", s_Report.m_PlainPathLength },
+                { "detour_distance", s_Report.m_DetourDistance },
+                { "detour_ratio", s_Report.m_DetourRatio },
+                { "avoided_trespass_edges", s_Report.m_AvoidedTrespassEdges },
+                { "avoided_stuck_nodes", s_Report.m_AvoidedStuckNodes },
                 { "known_legal_nodes", s_Report.m_KnownLegalNodes },
                 { "known_restricted_nodes", s_Report.m_KnownRestrictedNodes },
                 { "trespass_source", s_Report.m_TrespassSource },
                 { "trespass_exact", s_Report.m_TrespassExact },
+                { "trespass_exact_building", s_Report.m_TrespassExactBuilding },
                 { "blocked_by_trespass", s_Report.m_BlockedByTrespass }
             };
+            if (s_Report.m_HasBlockedNodePos) {
+                s_StealthJson["blocked_node_position"] = { { "x", s_Report.m_BlockedNodePos.x }, { "y", s_Report.m_BlockedNodePos.y }, { "z", s_Report.m_BlockedNodePos.z } };
+            }
             if (!s_Report.m_TopObserver.empty()) {
                 s_StealthJson["top_observer"] = s_Report.m_TopObserver;
                 s_StealthJson["top_observer_risk"] = s_Report.m_TopObserverRisk;
@@ -3357,6 +3534,13 @@ namespace Automation {
             p_Result = McpToolResult{ false, JobStatusJson() };
             return true;
         }
+        if (p_Name == "follow_actor") {
+            std::vector<Step> s_Steps;
+            s_Steps.push_back(ParseStep(p_Arguments, "follow_actor"));
+            StartJob("follow_actor", std::move(s_Steps), s_Now);
+            p_Result = McpToolResult{ false, JobStatusJson() };
+            return true;
+        }
         if (p_Name == "shoot") {
             std::vector<Step> s_Steps;
             s_Steps.push_back(ParseStep(p_Arguments, "shoot"));
@@ -3546,6 +3730,21 @@ namespace Automation {
                         "part": { "type": "string", "enum": [ "head", "torso", "center", "feet" ], "description": "Actor body part to aim at. Default head." },
                         "tolerance_deg": { "type": "number", "minimum": 0.05, "maximum": 15, "description": "Angular tolerance. Default 0.7 degrees." },
                         "timeout_ms": { "type": "integer", "minimum": 100, "maximum": 120000, "description": "Default 5000." }
+                    },
+                    "additionalProperties": false
+                }
+            },
+            {
+                "name": "follow_actor",
+                "description": "Start an async straight-line follow/approach task: steer the camera toward a living actor and hold W (plus Shift when run=true) until you are within 'distance' metres horizontally of them. Returns reached:true, distance, target_position, player_position, stuck_attempts. It is a simple follower (no pathfinding): for routes through doors/around obstacles use walk_to_xyz to a waypoint or follow in short hops; if stuck 4 times it fails with a hint.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "actor_id": { "type": [ "integer", "string" ], "description": "Actor runtime entity id (from get_actors)." },
+                        "actor_name": { "type": "string", "description": "Actor name or unique substring." },
+                        "distance": { "type": "number", "minimum": 0.5, "maximum": 40, "description": "Stop once within this horizontal distance (m). Default 4." },
+                        "run": { "type": "boolean", "description": "Hold Shift while following. Default false." },
+                        "timeout_ms": { "type": "integer", "minimum": 100, "maximum": 600000, "description": "Default 20000." }
                     },
                     "additionalProperties": false
                 }

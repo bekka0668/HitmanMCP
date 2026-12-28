@@ -4,6 +4,7 @@
 #include "InputTools.h"
 #include "NativeState.h"
 #include "Pathfinding.h"
+#include "ReflectionTools.h"
 #include "ToolArgs.h"
 
 #include <Windows.h>
@@ -597,9 +598,16 @@ namespace {
                 throw ToolArgs::Error("No local player is available right now.");
             }
             Functions::ZHitman5_SetOutfit->Call(s_Local.m_pInterfaceRef, s_KitRef, s_Charset, s_Variation, s_EnableModifiers, false);
+            // Rebuild/cache the exact trespass zone map for the new outfit now (parallel,
+            // disk-cached) so the next get_situation / plan_path is instant and exact.
+            const uint64_t s_PrefetchStart = GetTickCount64();
+            const bool s_Prefetched = Pathfinding::PrefetchExactTrespassMap(GuidToString(s_Kit->m_sId));
+            const int64_t s_PrefetchMs = static_cast<int64_t>(GetTickCount64() - s_PrefetchStart);
             return {
                 { "ok", true },
                 { "target", "player" },
+                { "trespass_map_prefetched", s_Prefetched },
+                { "trespass_map_build_ms", s_PrefetchMs },
                 { "applied", {
                     { "id", GuidToString(s_Kit->m_sId) },
                     { "name", ToStd(s_Kit->m_sCommonName) },
@@ -756,6 +764,92 @@ namespace {
         }
     }
 
+    // Lightweight actor motion tracker (C-25/C-26): samples actor positions every ~250 ms
+    // from the frame tick so get_area_intel can report approaching actors/enforcers and an
+    // estimated safe window. Velocities are smoothed; they are approximate.
+    struct ActorMotionSample {
+        uint64_t m_LastSampleMs = 0;
+        SVector3 m_LastPos{};
+        SVector3 m_Vel{};
+        bool m_HasVel = false;
+    };
+    std::unordered_map<std::string, ActorMotionSample> g_ActorMotion;
+    uint64_t g_LastMotionSampleMs = 0;
+
+    void ClearActorMotion() {
+        g_ActorMotion.clear();
+        g_LastMotionSampleMs = 0;
+    }
+
+    void SampleActorMotion(const uint64_t p_NowMs) {
+        if (!Globals::ActorManager) {
+            return;
+        }
+        if (g_LastMotionSampleMs != 0 && p_NowMs < g_LastMotionSampleMs + 250) {
+            return;
+        }
+        g_LastMotionSampleMs = p_NowMs;
+        for (const auto& s_Entry : Globals::ActorManager->m_activatedActors) {
+            ZActor* s_Actor = s_Entry.m_pInterfaceRef;
+            if (!s_Actor || IsPlaceholderActor(s_Actor)) {
+                continue;
+            }
+            ZEntityRef s_Ref;
+            s_Actor->GetID(s_Ref);
+            SVector3 s_Pos{};
+            if (!GetEntityPosition(s_Ref, s_Pos)) {
+                continue;
+            }
+            const std::string s_Id = std::to_string(GetActorEntityId(s_Actor));
+            ActorMotionSample& s_Sample = g_ActorMotion[s_Id];
+            if (s_Sample.m_LastSampleMs != 0 && p_NowMs > s_Sample.m_LastSampleMs + 50) {
+                const float s_Dt = static_cast<float>(p_NowMs - s_Sample.m_LastSampleMs) / 1000.0f;
+                const SVector3 s_Inst((s_Pos.x - s_Sample.m_LastPos.x) / s_Dt, (s_Pos.y - s_Sample.m_LastPos.y) / s_Dt, (s_Pos.z - s_Sample.m_LastPos.z) / s_Dt);
+                if (!s_Sample.m_HasVel) {
+                    s_Sample.m_Vel = s_Inst;
+                    s_Sample.m_HasVel = true;
+                }
+                else {
+                    s_Sample.m_Vel = SVector3(
+                        s_Sample.m_Vel.x * 0.6f + s_Inst.x * 0.4f,
+                        s_Sample.m_Vel.y * 0.6f + s_Inst.y * 0.4f,
+                        s_Sample.m_Vel.z * 0.6f + s_Inst.z * 0.4f);
+                }
+            }
+            s_Sample.m_LastSampleMs = p_NowMs;
+            s_Sample.m_LastPos = s_Pos;
+        }
+    }
+
+    struct ActorMotionInfo {
+        bool m_HasVel = false;
+        SVector3 m_Vel{};
+        float m_Speed = 0.0f;
+        float m_ClosingSpeed = 0.0f; // towards the player (>0 approaching)
+        bool m_Approaching = false;
+    };
+
+    ActorMotionInfo GetActorMotionInfo(const std::string& p_Id, const SVector3& p_ActorPos, const std::optional<SVector3>& p_PlayerPos) {
+        ActorMotionInfo s_Info;
+        const auto s_It = g_ActorMotion.find(p_Id);
+        if (s_It == g_ActorMotion.end() || !s_It->second.m_HasVel) {
+            return s_Info;
+        }
+        s_Info.m_HasVel = true;
+        s_Info.m_Vel = s_It->second.m_Vel;
+        s_Info.m_Speed = std::sqrt(s_Info.m_Vel.x * s_Info.m_Vel.x + s_Info.m_Vel.y * s_Info.m_Vel.y);
+        if (p_PlayerPos.has_value()) {
+            const float s_Dx = p_PlayerPos->x - p_ActorPos.x;
+            const float s_Dy = p_PlayerPos->y - p_ActorPos.y;
+            const float s_Dist = std::hypot(s_Dx, s_Dy);
+            if (s_Dist > 0.05f) {
+                s_Info.m_ClosingSpeed = (s_Info.m_Vel.x * s_Dx + s_Info.m_Vel.y * s_Dy) / s_Dist;
+            }
+            s_Info.m_Approaching = s_Info.m_ClosingSpeed > 0.25f && s_Info.m_Speed > 0.3f;
+        }
+        return s_Info;
+    }
+
     // Observed during this mission run (resets when the scene is (re)loaded). It is a
     // lightweight observation ledger: actor alive -> dead/pacified transitions and alert
     // flags seen while any situation/area/mission tool was called. Used for the run report
@@ -796,6 +890,7 @@ namespace {
         g_Mission = MissionLedger{};
         g_Mission.m_AttemptId = s_AttemptId;
         g_Mission.m_ResetReason = p_Reason;
+        ClearActorMotion();
     }
 
     // Frame watcher: remember that a loading screen / scene unload happened even if no MCP
@@ -1106,8 +1201,10 @@ namespace {
             }
             ++s_Group.first;
             if (static_cast<int>(s_Nearby.size()) < 40) {
-                s_Nearby.push_back({
-                    { "id", std::to_string(GetActorEntityId(s_Actor.m_Actor)) },
+                const std::string s_ActorId = std::to_string(GetActorEntityId(s_Actor.m_Actor));
+                const ActorMotionInfo s_Motion = GetActorMotionInfo(s_ActorId, s_Actor.m_Position, s_PlayerPos);
+                nlohmann::json s_ActorJson = {
+                    { "id", s_ActorId },
                     { "name", s_Actor.m_Name },
                     { "outfit", s_Actor.m_OutfitTitle },
                     { "distance", s_Actor.m_PlayerDistance },
@@ -1117,7 +1214,13 @@ namespace {
                     { "is_enforcer", s_Actor.m_IsEnforcer },
                     { "sees_through_disguise", s_Actor.m_IsEnforcer },
                     { "position", Vec3Json(s_Actor.m_Position) }
-                });
+                };
+                if (s_Motion.m_HasVel) {
+                    s_ActorJson["approaching"] = s_Motion.m_Approaching;
+                    s_ActorJson["closing_speed_mps"] = s_Motion.m_ClosingSpeed;
+                    s_ActorJson["speed_mps"] = s_Motion.m_Speed;
+                }
+                s_Nearby.push_back(std::move(s_ActorJson));
             }
         }
         std::sort(s_Nearby.begin(), s_Nearby.end(), [](const nlohmann::json& p_A, const nlohmann::json& p_B) {
@@ -1160,6 +1263,7 @@ namespace {
             s_TrespassRisk["status"] = SituationStatus(s_State);
             s_TrespassRisk["trespassing_spotted"] = static_cast<bool>(s_State.m_bHitmanTrespassingSpotted);
         }
+        s_TrespassRisk["exact_building"] = s_Trespass.m_ExactBuilding;
         s_TrespassRisk["hud_status"] = NativeState::GetHudStatusJson();
 
         // Witnesses: living actors within witness_radius, nearest first (up to 8).
@@ -1191,6 +1295,103 @@ namespace {
             });
         }
         const Pathfinding::ExposureInfo s_Exposure = Pathfinding::EvaluateExposure(*s_PlayerPos, s_OutfitKey);
+        const std::vector<Pathfinding::ObserverExposure> s_Observers = Pathfinding::EvaluateObservers(*s_PlayerPos, true);
+        nlohmann::json s_ActiveObservers = nlohmann::json::array();
+        int s_OccludedObservers = 0;
+        for (const Pathfinding::ObserverExposure& s_Obs : s_Observers) {
+            if (s_Obs.m_BeenOccluded) {
+                ++s_OccludedObservers;
+            }
+            if (!s_Obs.m_InCone) {
+                continue;
+            }
+            if (static_cast<int>(s_ActiveObservers.size()) < 8) {
+                s_ActiveObservers.push_back({
+                    { "name", s_Obs.m_Name },
+                    { "is_guard", s_Obs.m_Guard },
+                    { "is_enforcer", s_Obs.m_Enforcer },
+                    { "distance", s_Obs.m_Distance },
+                    { "risk", s_Obs.m_Risk },
+                    { "vision_range_m", s_Obs.m_Range },
+                    { "half_fov_deg", s_Obs.m_HalfFovDeg }
+                });
+            }
+        }
+        // Approaching enforcers (uses the motion tracker sampled by the frame tick).
+        nlohmann::json s_ApproachingEnforcers = nlohmann::json::array();
+        for (const NearbyActor& s_Actor : s_Actors) {
+            if (!s_Actor.m_Alive || !s_Actor.m_IsEnforcer) {
+                continue;
+            }
+            const ActorMotionInfo s_Motion = GetActorMotionInfo(std::to_string(GetActorEntityId(s_Actor.m_Actor)), s_Actor.m_Position, s_PlayerPos);
+            if (!s_Motion.m_HasVel || !s_Motion.m_Approaching) {
+                continue;
+            }
+            nlohmann::json s_Entry = {
+                { "name", s_Actor.m_Name },
+                { "outfit", s_Actor.m_OutfitTitle },
+                { "distance", s_Actor.m_PlayerDistance },
+                { "closing_speed_mps", s_Motion.m_ClosingSpeed },
+                { "eta_to_player_seconds", s_Motion.m_ClosingSpeed > 0.05f ? s_Actor.m_PlayerDistance / s_Motion.m_ClosingSpeed : -1.0 }
+            };
+            s_ApproachingEnforcers.push_back(std::move(s_Entry));
+            if (static_cast<int>(s_ApproachingEnforcers.size()) >= 8) {
+                break;
+            }
+        }
+        // Estimated safe window: how many seconds until any moving observer's vision cone
+        // reaches the player if both keep their current velocity/facing (linear model).
+        double s_SafeWindow = -1.0;
+        bool s_SafeWindowCurrentCone = s_Exposure.m_InAnyCone;
+        if (!s_SafeWindowCurrentCone) {
+            double s_BestSeconds = 1e9;
+            for (const Pathfinding::ObserverExposure& s_Obs : s_Observers) {
+                const NearbyActor* s_Match = nullptr;
+                for (const NearbyActor& s_Actor : s_Actors) {
+                    if (!s_Actor.m_Alive) {
+                        continue;
+                    }
+                    if (std::hypot(s_Actor.m_Position.x - s_Obs.m_Position.x, s_Actor.m_Position.y - s_Obs.m_Position.y) < 0.35f) {
+                        s_Match = &s_Actor;
+                        break;
+                    }
+                }
+                if (!s_Match) {
+                    continue;
+                }
+                const ActorMotionInfo s_Motion = GetActorMotionInfo(std::to_string(GetActorEntityId(s_Match->m_Actor)), s_Match->m_Position, s_PlayerPos);
+                if (!s_Motion.m_HasVel || s_Motion.m_Speed < 0.3f) {
+                    continue;
+                }
+                const float s_HalfFovCos = std::cos(s_Obs.m_HalfFovDeg * 0.017453292519943295f);
+                for (double s_T = 0.5; s_T <= 12.0; s_T += 0.5) {
+                    const float s_Fx = s_Obs.m_Position.x + s_Motion.m_Vel.x * static_cast<float>(s_T);
+                    const float s_Fy = s_Obs.m_Position.y + s_Motion.m_Vel.y * static_cast<float>(s_T);
+                    const float s_Dx = s_PlayerPos->x - s_Fx;
+                    const float s_Dy = s_PlayerPos->y - s_Fy;
+                    const float s_Dist = std::hypot(s_Dx, s_Dy);
+                    if (s_Dist > s_Obs.m_Range || std::fabs(s_PlayerPos->z - s_Obs.m_Position.z) > 3.0f) {
+                        continue;
+                    }
+                    const float s_Cos = s_Dist > 0.35f ? (s_Dx * s_Obs.m_Forward.x + s_Dy * s_Obs.m_Forward.y) / s_Dist : 1.0f;
+                    if (s_Cos >= s_HalfFovCos) {
+                        if (s_T < s_BestSeconds) {
+                            s_BestSeconds = s_T;
+                        }
+                        break;
+                    }
+                }
+            }
+            if (s_BestSeconds < 1e8) {
+                s_SafeWindow = s_BestSeconds;
+            }
+        }
+        int s_WitnessesWithin6m = 0;
+        for (const WitnessEntry& s_Entry : s_WitnessesAll) {
+            if (s_Entry.m_Distance <= 6.0) {
+                ++s_WitnessesWithin6m;
+            }
+        }
         nlohmann::json s_Witnesses = {
             { "radius", s_WitnessRadius },
             { "count", static_cast<int>(s_WitnessesAll.size()) },
@@ -1202,7 +1403,18 @@ namespace {
             { "in_enforcer_cone", s_Exposure.m_InEnforcerCone },
             { "nearest_observer_distance", s_Exposure.m_NearestObserverDistance },
             { "top_observer", s_Exposure.m_TopObserver },
-            { "exposure_risk", s_Exposure.m_Risk }
+            { "exposure_risk", s_Exposure.m_Risk },
+            { "active_observers", std::move(s_ActiveObservers) },
+            { "occluded_observers", s_OccludedObservers },
+            { "approaching_enforcers", std::move(s_ApproachingEnforcers) },
+            { "estimated_safe_window_seconds", s_SafeWindowCurrentCone ? nlohmann::json(0.0) : (s_SafeWindow >= 0.0 ? nlohmann::json(s_SafeWindow) : nlohmann::json(nullptr)) },
+            { "safe_window_basis", "Linear model: observer positions move with their tracked velocity and keep their current facing (ignores turning). 0 = you are in a vision cone now; null = no observer predicted to enter a cone within 12 s (or no motion samples yet)." },
+            { "safe_to", {
+                { "subdue", s_WitnessesWithin6m == 0 && !s_Exposure.m_InAnyCone },
+                { "change_disguise", !s_Exposure.m_InAnyCone && (s_Exposure.m_NearestObserverDistance < 0.0f || s_Exposure.m_NearestObserverDistance > 5.0f) },
+                { "poison", s_WitnessesWithin6m == 0 && !s_Exposure.m_InAnyCone },
+                { "heuristic", true }
+            } }
         };
         nlohmann::json s_Suspicion = {
             { "status", "clear" },
@@ -1245,6 +1457,64 @@ namespace {
             { "outfit_groups_within_radius", std::move(s_OutfitGroups) },
             { "actors_within_radius", std::move(s_Nearby) },
             { "hint", s_Hint }
+        };
+    }
+
+    struct PendingKeyTap {
+        uint64_t m_AtMs = 0;
+        std::string m_Key;
+        uint64_t m_HoldMs = 110;
+    };
+    std::vector<PendingKeyTap> g_PendingKeyTaps;
+
+    nlohmann::json ToolInteractWithCurrentPrompt(const nlohmann::json& p_Args) {
+        const double s_MaxDistance = ToolArgs::Number(p_Args, "max_distance", false, 3.0);
+        const nlohmann::json s_Prompts = GameplayTools::GetInteractionPromptJson(s_MaxDistance, 6, true);
+        const nlohmann::json s_Primary = s_Prompts.contains("primary") ? s_Prompts["primary"] : nlohmann::json(nullptr);
+        if (!s_Primary.is_object()) {
+            return {
+                { "ok", false },
+                { "error", "no_prompt_in_range" },
+                { "hint", "No interaction candidate is in front of you right now (heuristic prompt reader). Move closer or take a screenshot to see the HUD prompt." }
+            };
+        }
+        const std::string s_Prompt = s_Primary.value("prompt", "");
+        const std::string s_Key = s_Primary.value("key", "");
+        if (s_Key.empty()) {
+            return { { "ok", false }, { "error", "no_key_for_prompt" }, { "prompt", s_Primary } };
+        }
+        if (!InputTools::EnsureForeground(true)) {
+            return {
+                { "ok", false },
+                { "error", "not_foreground" },
+                { "prompt", s_Primary },
+                { "hint", "The HITMAN window is not in the foreground; call focus_game first (if that is okay for the user)." }
+            };
+        }
+        const std::string s_PromptLower = ToLower(s_Prompt);
+        const std::string s_KeySequence = s_Primary.value("key_sequence", "");
+        const uint64_t s_Now = GetTickCount64();
+        uint64_t s_HoldMs = 120;
+        bool s_SequencePending = false;
+        if (s_PromptLower.find("dump") != std::string::npos) {
+            s_HoldMs = 1900; // [G] DUMP must be held ~1.8 s
+        }
+        const bool s_Tapped = InputTools::InjectKeyTap(s_Key.c_str(), s_HoldMs, true);
+        if (s_Tapped && !s_KeySequence.empty() && s_KeySequence.find("enter") != std::string::npos) {
+            g_PendingKeyTaps.push_back({ s_Now + 400, "enter", 120 });
+            if (s_KeySequence.find("g") != std::string::npos && s_Key != "g") {
+                g_PendingKeyTaps.push_back({ s_Now + 180, "g", 120 });
+            }
+            s_SequencePending = true;
+        }
+        return {
+            { "ok", s_Tapped },
+            { "prompt", s_Primary },
+            { "key_pressed", s_Key },
+            { "hold_ms", s_HoldMs },
+            { "key_sequence", s_KeySequence },
+            { "sequence_pending", s_SequencePending },
+            { "note", "Presses the suggested key for the current prompt candidate (heuristic focus, not the exact HUD focus). Dump prompts hold G ~1.9 s; Unlock taps G then Enter ~0.4 s later (scheduled from the frame tick). Verify the result with get_situation / screenshot." }
         };
     }
 
@@ -1576,6 +1846,21 @@ namespace {
         if (p_Sub->m_bOverrideInteractionRange) {
             s_Json["override_range"] = p_Sub->m_fOverrideInteractionRangeValue;
         }
+        auto s_AddCondition = [&s_Json](const char* p_Key, const ZEntityRef& p_Ref) {
+            if (!p_Ref) {
+                return;
+            }
+            const nlohmann::json s_Desc = ReflectionTools::DescribeEntityRef(p_Ref, 8);
+            if (s_Desc.is_object()) {
+                s_Json[p_Key] = {
+                    { "type", s_Desc.value("type", "") },
+                    { "properties", s_Desc.value("properties", nlohmann::json::object()) }
+                };
+            }
+        };
+        s_AddCondition("usable_condition", p_Sub->m_rUsableCondition.m_entityRef);
+        s_AddCondition("visible_condition", p_Sub->m_rVisibleCondition.m_entityRef);
+        s_AddCondition("ready_condition", p_Sub->m_rReadyCondition.m_entityRef);
         SVector3 s_Pos{};
         if (p_Sub->m_rContextLocation.m_entityRef && GetEntityPosition(p_Sub->m_rContextLocation.m_entityRef, s_Pos)) {
             s_Json["context_position"] = Vec3Json(s_Pos);
@@ -1616,6 +1901,8 @@ namespace {
             const size_t s_SubCount = static_cast<size_t>(s_Action->m_aSubactions.size());
             nlohmann::json s_Subs = nlohmann::json::array();
             std::string s_PromptHaystack;
+            std::string s_FirstPrompt;
+            std::string s_FirstDescription;
             SVector3 s_FallbackPos{};
             bool s_HasFallbackPos = false;
             for (size_t j = 0; j < s_SubCount; ++j) {
@@ -1623,7 +1910,15 @@ namespace {
                 if (!s_Sub) {
                     continue;
                 }
-                s_PromptHaystack += "\n" + ToStd(s_Sub->m_sPromptText) + "\n" + ToStd(s_Sub->m_sPromptDescriptionText);
+                const std::string s_SubPrompt = ToStd(s_Sub->m_sPromptText);
+                const std::string s_SubDesc = ToStd(s_Sub->m_sPromptDescriptionText);
+                if (s_FirstPrompt.empty() && !s_SubPrompt.empty()) {
+                    s_FirstPrompt = s_SubPrompt;
+                }
+                if (s_FirstDescription.empty() && !s_SubDesc.empty()) {
+                    s_FirstDescription = s_SubDesc;
+                }
+                s_PromptHaystack += "\n" + s_SubPrompt + "\n" + s_SubDesc;
                 if (!s_HasFallbackPos) {
                     if (s_Sub->m_rContextLocation.m_entityRef && GetEntityPosition(s_Sub->m_rContextLocation.m_entityRef, s_FallbackPos)) {
                         s_HasFallbackPos = true;
@@ -1668,6 +1963,8 @@ namespace {
             nlohmann::json s_Json = {
                 { "action", s_Name },
                 { "default_item", s_DefaultItem },
+                { "prompt", s_FirstPrompt },
+                { "description", s_FirstDescription },
                 { "object_id", std::to_string(GetEntityId(s_Action->m_Object)) },
                 { "action_type", static_cast<int32_t>(s_Action->m_eActionType) },
                 { "action_type_name", ActionTypeFlagsText(static_cast<int32_t>(s_Action->m_eActionType)) },
@@ -2068,7 +2365,20 @@ namespace {
                 { "enemies_alerted", p_State.m_actorCounts.m_nEnemiesIsAlerted },
                 { "enemies_alerted_armed", p_State.m_actorCounts.m_nEnemiesIsAlertedArmed },
                 { "enemies_engaged", p_State.m_actorCounts.m_nEnemiesIsEngaged },
-                { "enemies_in_combat", p_State.m_actorCounts.m_nEnemiesInCombat }
+                { "enemies_in_combat", p_State.m_actorCounts.m_nEnemiesInCombat },
+                { "unconscious_witnesses", p_State.m_nUnconsciousWitnesses },
+                { "alertable_actor_on_screen", p_State.m_actorCounts.m_nAlertableActorOnScreen },
+                { "alertable_guard_on_screen", p_State.m_actorCounts.m_nAlertableGuardOnScreen }
+            } },
+            { "attention", {
+                { "max", p_State.m_fAttentionMax },
+                { "max_pan", p_State.m_fAttentionMaxPan },
+                { "audible_max", p_State.m_fAudibleAttentionMax },
+                { "audible_max_pan", p_State.m_fAudibleAttentionMaxPan },
+                { "security_camera_max", p_State.m_fSecurityCameraAttentionMax },
+                { "trespassing_max", p_State.m_fTrespassingAttentionMax },
+                { "disguise_max", p_State.m_fDisguiseAttentionMax },
+                { "note", "Raw live game attention meter values: max = general detection/curiosity, audible = noise, security_camera, trespassing, disguise. Scale is the game's internal one (not normalized); a rising max means someone is noticing you right now." }
             } }
         };
     }
@@ -2208,6 +2518,68 @@ namespace {
         s_Player["holding_firearm"] = s_Held.m_HasItem && s_Held.m_IsFirearm;
         s_Player["ammo"] = s_Held.m_IsFirearm ? AmmoJson(s_Held.m_Firearm) : nullptr;
         s_Player["auto_holster_illegal"] = g_AutoHolsterIllegal.load(std::memory_order_relaxed);
+        // Live player state (C-26): stance estimate, movement, dragging, current automation job.
+        {
+            nlohmann::json s_Live = nlohmann::json::object();
+            const bool s_HasPlayerPos = TryGetPlayerPosition().has_value();
+            const SVector3 s_PlayerPosLive = s_HasPlayerPos ? *TryGetPlayerPosition() : SVector3{};
+            bool s_Crouched = false;
+            bool s_StanceKnown = false;
+            float s_CamPitch = 0.0f;
+            if (Functions::GetCurrentCamera) {
+                if (ZCameraEntity* s_Cam = Functions::GetCurrentCamera->Call()) {
+                    const SMatrix s_CamM = s_Cam->GetObjectToWorldMatrix();
+                    const SVector3 s_Fwd(-s_CamM.ZAxis.x, -s_CamM.ZAxis.y, -s_CamM.ZAxis.z);
+                    const float s_FwdLen = std::sqrt(s_Fwd.x * s_Fwd.x + s_Fwd.y * s_Fwd.y + s_Fwd.z * s_Fwd.z);
+                    if (s_FwdLen > 0.01f) {
+                        const float s_Fz = s_Fwd.z / s_FwdLen;
+                        s_CamPitch = std::asin((std::max)(-1.0f, (std::min)(1.0f, s_Fz))) * 57.2957795f;
+                    }
+                    if (s_HasPlayerPos) {
+                        const float s_Sin = std::sin(-s_CamPitch * 0.017453292519943295f);
+                        const float s_StandingCamHeight = 2.086f + 1.64f * (std::max)(-0.2f, (std::min)(1.0f, s_Sin));
+                        const float s_ActualHeight = s_CamM.Trans.z - s_PlayerPosLive.z;
+                        if (s_ActualHeight > 0.5f && s_ActualHeight < 4.5f) {
+                            s_Crouched = (s_StandingCamHeight - s_ActualHeight) > 0.15f;
+                            s_StanceKnown = true;
+                        }
+                    }
+                }
+            }
+            if (s_StanceKnown) {
+                s_Live["crouched"] = s_Crouched;
+                s_Live["stance"] = s_Crouched ? "crouched" : "standing";
+                s_Live["stance_heuristic"] = true;
+            }
+            else {
+                s_Live["stance"] = nullptr;
+                s_Live["stance_heuristic"] = true;
+            }
+            s_Live["camera_pitch_deg"] = s_CamPitch;
+            s_Live["velocity"] = s_Hitman->m_fVelocity;
+            s_Live["moving"] = s_Hitman->m_fVelocity > 0.25f;
+            s_Live["movement_flags"] = std::to_string(s_Hitman->m_nMovementFlags);
+            s_Live["locomotion_flag"] = std::to_string(s_Hitman->m_nLocomotionFlag);
+            bool s_Dragging = false;
+            std::string s_DraggingName;
+            if (Globals::ActorManager) {
+                for (const auto& s_Entry : Globals::ActorManager->m_activatedActors) {
+                    ZActor* s_Actor = s_Entry.m_pInterfaceRef;
+                    if (s_Actor && (s_Actor->m_bIsBeingDragged || s_Actor->m_bIsBeingDumped)) {
+                        s_Dragging = true;
+                        s_DraggingName = GetActorNameString(s_Actor);
+                        break;
+                    }
+                }
+            }
+            s_Live["dragging_body"] = s_Dragging;
+            if (s_Dragging) {
+                s_Live["dragging_body_name"] = s_DraggingName;
+            }
+            const std::string s_JobName = Automation::ActiveJobName();
+            s_Live["current_job"] = s_JobName.empty() ? nlohmann::json(nullptr) : nlohmann::json(s_JobName);
+            s_Player["live"] = std::move(s_Live);
+        }
         s_Result["player"] = std::move(s_Player);
 
         if (Globals::GameStatsManager) {
@@ -2423,15 +2795,22 @@ namespace {
                     s_Illegal = IsItemIllegal(s_Desc);
                 }
                 const std::string s_Title = PrettyItemTitle(s_TitleRaw);
-                s_Items.push_back({ s_Distance, {
+                const bool s_InReach = s_Distance <= 1.6; // approximate F-prompt range
+                nlohmann::json s_ItemJson = {
                     { "id", std::to_string(GetEntityId(s_Ref)) },
                     { "title", s_Title },
                     { "item_id", s_ItemId },
                     { "distance", s_Distance },
+                    { "in_reach", s_InReach },
+                    { "interaction_range_m", 1.6 },
                     { "position", Vec3Json(s_ItemPos) },
                     { "illegal", s_Illegal },
                     { "firearm", s_Ref.QueryInterface<IFirearm>() != nullptr }
-                } });
+                };
+                if (s_Title != s_TitleRaw) {
+                    s_ItemJson["title_raw"] = s_TitleRaw;
+                }
+                s_Items.push_back({ s_Distance, std::move(s_ItemJson) });
             }
             std::sort(s_Items.begin(), s_Items.end(), [](const ItemEntry& p_A, const ItemEntry& p_B) { return p_A.m_Distance < p_B.m_Distance; });
             for (const ItemEntry& s_Entry : s_Items) {
@@ -2521,6 +2900,7 @@ namespace {
             { "count", s_Prompts.value("count", 0) },
             { "primary", s_Prompts.contains("primary") ? s_Prompts["primary"] : nlohmann::json(nullptr) }
         };
+        s_Result["silent_assassin"] = NativeState::GetSilentAssassinJson();
         if (!s_Hints.empty()) {
             s_Result["hints"] = std::move(s_Hints);
         }
@@ -2612,8 +2992,24 @@ namespace {
             s_Warnings.push_back("noise_or_crime_noticed");
         }
         const bool s_AllDone = p_Objectives.value("all_completed", false);
+        const NativeState::SilentAssassinInfo s_GameSa = NativeState::GetSilentAssassinStatus();
         std::string s_Rating;
-        if (!s_Violations.empty()) {
+        if (s_GameSa.m_Available) {
+            // Use the game's own HUD Silent Assassin indicator as the authoritative rating.
+            if (!s_GameSa.m_Eligible) {
+                s_Rating = "silent_assassin_lost";
+            }
+            else if (s_AllDone) {
+                s_Rating = "silent_assassin_likely";
+            }
+            else if (!s_Warnings.empty()) {
+                s_Rating = "at_risk";
+            }
+            else {
+                s_Rating = "clean_so_far";
+            }
+        }
+        else if (!s_Violations.empty()) {
             s_Rating = "silent_assassin_lost";
         }
         else if (!s_Warnings.empty()) {
@@ -2625,13 +3021,17 @@ namespace {
         else {
             s_Rating = "clean_so_far";
         }
-        return {
+        nlohmann::json s_GameJson = NativeState::GetSilentAssassinJson();
+        nlohmann::json s_RatingJson = {
             { "rating", s_Rating },
-            { "silent_assassin_possible", s_Violations.empty() },
+            { "rating_source", s_GameSa.m_Available ? "game_hud_indicator" : "heuristic" },
+            { "silent_assassin_possible", s_GameSa.m_Available ? s_GameSa.m_Eligible : s_Violations.empty() },
             { "violations", s_Violations },
             { "warnings", s_Warnings },
-            { "note", "Heuristic from the alerts/casualties observed by the mod during this mission attempt (get_situation / get_area_intel / get_mission_status calls). A knockout (pacified/unconscious) is not a kill; 'searching' alone is only a warning. The game's own rating / SA violation readout is not read on this build; finish the mission and read the results screen (or a screenshot) for the official rating." }
+            { "game_indicator", s_GameJson },
+            { "note", "When game_indicator.available is true the rating comes from the game's own HUD Silent Assassin eligibility flag (ZHUDSilentAssassinOptionController.eligible): eligible=false means Silent Assassin is lost right now. violations/warnings are the mod's observation ledger (a knockout is not a kill; 'searching' alone is only a warning). If the indicator is still scanning, the heuristic from this mission attempt is used until the next call. Finish the mission and read the results screen for the official score." }
         };
+        return s_RatingJson;
     }
 
     nlohmann::json RunReportJson(const nlohmann::json& p_Objectives, const int p_TargetsAlive, const int p_TargetsPacified, const int p_TargetsDead) {
@@ -2781,11 +3181,14 @@ namespace {
             s_Hints.push_back("All contract objectives are completed - leave the mission area / reach an exit to finish, unless you still want to explore for a better rating.");
         }
         const std::string s_Rating = s_Result["rating"].value("rating", "");
+        const std::string s_RatingSource = s_Result["rating"].value("rating_source", "");
         if (s_Rating == "silent_assassin_lost") {
-            s_Hints.push_back("Silent Assassin looks lost for this run (see rating.violations). If the user asked for SA, consider restarting the mission; otherwise finish it.");
+            s_Hints.push_back(std::string(s_RatingSource == "game_hud_indicator" ? "The game's HUD Silent Assassin indicator is OFF (SA eligibility lost)" : "Silent Assassin looks lost for this run") +
+                " (see rating.violations / rating.game_indicator). If the user asked for SA, consider restarting the mission; otherwise finish it.");
         }
         else if (s_Rating == "silent_assassin_likely") {
-            s_Hints.push_back("No violations observed and all objectives are done - Silent Assassin is likely if you exit now.");
+            s_Hints.push_back(std::string(s_RatingSource == "game_hud_indicator" ? "The game's HUD Silent Assassin indicator is still ON" : "No violations observed") +
+                " and all objectives are done - Silent Assassin is likely if you exit now.");
         }
         if (!s_Hints.empty()) {
             s_Result["hints"] = std::move(s_Hints);
@@ -2805,6 +3208,7 @@ namespace {
         { "get_area_intel", &ToolGetAreaIntel },
         { "kill_actor", &ToolKillActor },
         { "subdue_actor", &ToolSubdueActor },
+        { "interact_with_current_prompt", &ToolInteractWithCurrentPrompt },
         { "revive_actor", &ToolReviveActor },
         { "list_items", &ToolListItems },
         { "list_actions", &ToolListActions },
@@ -2817,6 +3221,13 @@ namespace {
 }
 
 namespace GameplayTools {
+    MissionAttemptInfo GetMissionAttemptInfo() {
+        MissionAttemptInfo s_Info;
+        s_Info.m_AttemptId = g_Mission.m_AttemptId;
+        s_Info.m_ResetReason = g_Mission.m_ResetReason;
+        return s_Info;
+    }
+
     HeldItemInfo GetHeldItemInfo() {
         const HeldItemState s_Held = ReadHeldItem();
         HeldItemInfo s_Info;
@@ -3154,6 +3565,16 @@ namespace GameplayTools {
                     if (s_PromptLower.find("unlock") != std::string::npos && s_ActionHasOpenOrClose) {
                         continue;
                     }
+                    // The subaction's usable condition entity exposes its cached boolean in
+                    // the reflected property "m_bValue": skip subactions that are currently
+                    // unusable (e.g. the Open prompt of a locked door, or the Unlock prompt of
+                    // an unlocked one) so the prompt reader matches the HUD.
+                    if (s_Sub->m_rUsableCondition.m_entityRef) {
+                        bool s_UsableCondition = true;
+                        if (ReflectionTools::TryReadBoolProperty(s_Sub->m_rUsableCondition.m_entityRef, "m_bValue", s_UsableCondition) && !s_UsableCondition) {
+                            continue;
+                        }
+                    }
                     SVector3 s_Pos{};
                     bool s_HasPos = false;
                     if (s_Sub->m_rContextLocation.m_entityRef && GetEntityPosition(s_Sub->m_rContextLocation.m_entityRef, s_Pos)) {
@@ -3236,6 +3657,8 @@ namespace GameplayTools {
                     { "description", s_Title },
                     { "title", s_Title },
                     { "item_id", s_ItemId },
+                    { "in_interaction_reach", s_Dist <= 1.6 },
+                    { "interaction_range_m", 1.6 },
                     { "illegal", s_Illegal },
                     { "firearm", s_Ref.QueryInterface<IFirearm>() != nullptr }
                 };
@@ -3348,6 +3771,27 @@ namespace GameplayTools {
 
     void Tick(const uint64_t p_NowMs) {
         TickMissionTracker();
+        if (g_Mission.m_Active) {
+            SampleActorMotion(p_NowMs);
+        }
+        // Pre-warm the background lookup for the game's HUD Silent Assassin indicator so
+        // the first get_mission_status / get_situation after a load usually has it ready.
+        {
+            static uint64_t s_NextSaPollMs = 0;
+            if (p_NowMs >= s_NextSaPollMs) {
+                s_NextSaPollMs = p_NowMs + 500;
+                NativeState::GetSilentAssassinStatus();
+            }
+        }
+        for (auto s_It = g_PendingKeyTaps.begin(); s_It != g_PendingKeyTaps.end();) {
+            if (p_NowMs >= s_It->m_AtMs) {
+                InputTools::InjectKeyTap(s_It->m_Key.c_str(), s_It->m_HoldMs, true);
+                s_It = g_PendingKeyTaps.erase(s_It);
+            }
+            else {
+                ++s_It;
+            }
+        }
         if (g_SubduePending) {
             if (p_NowMs >= g_SubdueNextTapAtMs) {
                 if (g_SubdueTapsRemaining > 0) {
@@ -3410,6 +3854,7 @@ namespace GameplayTools {
 
     void Shutdown() {
         g_SubduePending = false;
+        g_PendingKeyTaps.clear();
         g_Mission = MissionLedger{};
         g_PendingResetReason = "start";
     }
@@ -3520,6 +3965,17 @@ namespace GameplayTools {
                         "taps": { "type": "integer", "minimum": 1, "maximum": 80, "description": "How many times to tap Q. Finishing a subdue needs repeated Q presses (first grabs, more knock out). Default 18." },
                         "tap_interval_ms": { "type": "integer", "minimum": 60, "maximum": 2000, "description": "Delay between repeated Q taps. Default 170." },
                         "delay_ms": { "type": "integer", "minimum": 0, "maximum": 5000, "description": "Delay before the first Q tap (after a teleport) so the in-game prompt can appear. Default 500." }
+                    },
+                    "additionalProperties": false
+                }
+            },
+            {
+                "name": "interact_with_current_prompt",
+                "description": "Press the suggested key for the current interaction prompt candidate (from the heuristic prompt reader: pick up F, take disguise T, drag body B, subdue Q, open/use/closet E, dump G held ~1.9 s, unlock G then Enter ~0.4 s later). Fails with no_prompt_in_range when nothing is in front. Use this instead of guessing keys; verify with get_situation or a screenshot. For precise pickup/disguise/body handling prefer pick_up_item / take_disguise / hide_body which verify completion.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "max_distance": { "type": "number", "minimum": 0.3, "maximum": 12, "description": "Prompt candidate search radius in metres. Default 3.0." }
                     },
                     "additionalProperties": false
                 }

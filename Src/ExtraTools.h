@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
 
 #include <nlohmann/json.hpp>
 
@@ -18,4 +19,9 @@ namespace ExtraTools {
 
     // Cancels controllers and releases injected input when the mod unloads.
     void RestoreOnUnload();
+
+    // Session-wide playstyle: "standard" (default), "legit" (cheat tools blocked:
+    // teleport_player/actor, kill_actor, revive_actor, set_disguise, set_player_invincible,
+    // subdue_actor{teleport:true}, walk teleport fallback) or "cheats" (all allowed).
+    std::string GetPlaystyle();
 }

@@ -1,7 +1,9 @@
 #include "GameTools.h"
 
 #include "ExtraTools.h"
+#include "GameplayTools.h"
 #include "Log.h"
+#include "ReflectionTools.h"
 
 #include <IModSDK.h>
 #include <Globals.h>
@@ -15,15 +17,21 @@
 #include <Glacier/ZScene.h>
 #include <Glacier/ZModule.h>
 #include <Glacier/ZGameTime.h>
+#include <Glacier/ZGameUIManager.h>
 #include <Glacier/ZMath.h>
 #include <Glacier/ZOutfit.h>
 #include <Glacier/ZPrimitives.h>
 
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <Windows.h>
 #include <DirectXMath.h>
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <filesystem>
 #include <limits>
 #include <optional>
 #include <stdexcept>
@@ -688,7 +696,216 @@ namespace {
     // Tool implementations
     // -------------------------------------------------------------------------
 
-    nlohmann::json ToolGetState(const nlohmann::json&) {
+    uint64_t FileTimeToUnixMs(const FILETIME& p_Time) {
+        ULARGE_INTEGER s_Value{};
+        s_Value.LowPart = p_Time.dwLowDateTime;
+        s_Value.HighPart = p_Time.dwHighDateTime;
+        constexpr uint64_t c_EpochDiff100ns = 116444736000000000ull; // 1601 -> 1970
+        if (s_Value.QuadPart <= c_EpochDiff100ns) {
+            return 0;
+        }
+        return (s_Value.QuadPart - c_EpochDiff100ns) / 10000ull;
+    }
+
+    bool GetPathWriteInfo(const std::filesystem::path& p_Path, uint64_t& p_ModifiedUnixMs, uint64_t& p_SizeBytes) {
+        WIN32_FILE_ATTRIBUTE_DATA s_Data{};
+        if (!GetFileAttributesExW(p_Path.c_str(), GetFileExInfoStandard, &s_Data)) {
+            return false;
+        }
+        p_ModifiedUnixMs = FileTimeToUnixMs(s_Data.ftLastWriteTime);
+        ULARGE_INTEGER s_Size{};
+        s_Size.LowPart = s_Data.nFileSizeLow;
+        s_Size.HighPart = s_Data.nFileSizeHigh;
+        p_SizeBytes = s_Size.QuadPart;
+        return true;
+    }
+
+    std::string WideToUtf8(const std::wstring& p_Value) {
+        if (p_Value.empty()) {
+            return {};
+        }
+        const int s_Len = WideCharToMultiByte(CP_UTF8, 0, p_Value.c_str(), static_cast<int>(p_Value.size()), nullptr, 0, nullptr, nullptr);
+        if (s_Len <= 0) {
+            return {};
+        }
+        std::string s_Out(static_cast<size_t>(s_Len), '\0');
+        WideCharToMultiByte(CP_UTF8, 0, p_Value.c_str(), static_cast<int>(p_Value.size()), s_Out.data(), s_Len, nullptr, nullptr);
+        return s_Out;
+    }
+
+    std::wstring AnsiToWide(const std::string& p_Value) {
+        if (p_Value.empty()) {
+            return {};
+        }
+        const int s_Len = MultiByteToWideChar(CP_ACP, 0, p_Value.c_str(), static_cast<int>(p_Value.size()), nullptr, 0);
+        if (s_Len <= 0) {
+            return {};
+        }
+        std::wstring s_Out(static_cast<size_t>(s_Len), L'\0');
+        MultiByteToWideChar(CP_ACP, 0, p_Value.c_str(), static_cast<int>(p_Value.size()), s_Out.data(), s_Len);
+        return s_Out;
+    }
+
+    bool IsDirectoryPathW(const std::wstring& p_Path) {
+        if (p_Path.empty() || p_Path.size() >= MAX_PATH) {
+            return false;
+        }
+        const DWORD s_Attr = GetFileAttributesW(p_Path.c_str());
+        return s_Attr != INVALID_FILE_ATTRIBUTES && (s_Attr & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    }
+
+    nlohmann::json ListSaveSlotsJson() {
+        std::string s_SteamPath;
+        HKEY s_Key = nullptr;
+        if (RegOpenKeyExA(HKEY_CURRENT_USER, "Software\\Valve\\Steam", 0, KEY_READ, &s_Key) == ERROR_SUCCESS) {
+            char s_Buf[MAX_PATH]{};
+            DWORD s_Size = sizeof(s_Buf);
+            DWORD s_Type = 0;
+            if (RegQueryValueExA(s_Key, "SteamPath", nullptr, &s_Type, reinterpret_cast<LPBYTE>(s_Buf), &s_Size) == ERROR_SUCCESS && s_Type == REG_SZ) {
+                s_SteamPath = s_Buf;
+            }
+            RegCloseKey(s_Key);
+        }
+        if (s_SteamPath.empty()) {
+            if (const char* s_Env = std::getenv("STEAM_PATH")) {
+                s_SteamPath = s_Env;
+            }
+        }
+        std::vector<std::wstring> s_UserdataRoots;
+        if (!s_SteamPath.empty()) {
+            std::wstring s_Root = AnsiToWide(s_SteamPath);
+            for (wchar_t& s_Char : s_Root) {
+                if (s_Char == L'/') {
+                    s_Char = L'\\';
+                }
+            }
+            if (!s_Root.empty() && s_Root.back() != L'\\') {
+                s_Root += L'\\';
+            }
+            s_UserdataRoots.push_back(s_Root + L"userdata");
+        }
+        s_UserdataRoots.emplace_back(L"C:\\Program Files (x86)\\Steam\\userdata");
+        s_UserdataRoots.emplace_back(L"C:\\Program Files\\Steam\\userdata");
+
+        struct SaveEntry {
+            uint64_t m_ModifiedMs = 0;
+            uint64_t m_DataBytes = 0;
+            uint64_t m_IndexBytes = 0;
+            std::string m_Slot;
+            std::string m_Kind;
+            std::string m_Path;
+            std::string m_SteamUser;
+        };
+        std::vector<SaveEntry> s_Saves;
+        std::string s_UsedRoot;
+        for (const std::wstring& s_Root : s_UserdataRoots) {
+            if (!IsDirectoryPathW(s_Root)) {
+                continue;
+            }
+            bool s_FoundHere = false;
+            WIN32_FIND_DATAW s_UserData{};
+            const std::wstring s_UserPattern = s_Root + L"\\*";
+            HANDLE s_UserFind = FindFirstFileW(s_UserPattern.c_str(), &s_UserData);
+            if (s_UserFind != INVALID_HANDLE_VALUE) {
+                do {
+                    if ((s_UserData.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+                        continue;
+                    }
+                    const std::wstring s_User = s_UserData.cFileName;
+                    if (s_User == L"." || s_User == L"..") {
+                        continue;
+                    }
+                    const std::wstring s_Remote = s_Root + L"\\" + s_User + L"\\1659040\\remote";
+                    if (!IsDirectoryPathW(s_Remote)) {
+                        continue;
+                    }
+                    WIN32_FIND_DATAW s_SlotData{};
+                    const std::wstring s_SlotPattern = s_Remote + L"\\*";
+                    HANDLE s_SlotFind = FindFirstFileW(s_SlotPattern.c_str(), &s_SlotData);
+                    if (s_SlotFind == INVALID_HANDLE_VALUE) {
+                        continue;
+                    }
+                    do {
+                        if ((s_SlotData.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+                            continue;
+                        }
+                        const std::wstring s_Slot = s_SlotData.cFileName;
+                        std::string s_Kind;
+                        if (s_Slot.rfind(L"AutoSave", 0) == 0) {
+                            s_Kind = "autosave";
+                        }
+                        else if (s_Slot.rfind(L"QuickSave", 0) == 0) {
+                            s_Kind = "quicksave";
+                        }
+                        else {
+                            continue;
+                        }
+                        const std::wstring s_SlotDir = s_Remote + L"\\" + s_Slot;
+                        const std::wstring s_DataPath = s_SlotDir + L"\\data.save";
+                        WIN32_FILE_ATTRIBUTE_DATA s_DataInfo{};
+                        if (!GetFileAttributesExW(s_DataPath.c_str(), GetFileExInfoStandard, &s_DataInfo)) {
+                            continue;
+                        }
+                        WIN32_FILE_ATTRIBUTE_DATA s_IndexInfo{};
+                        uint64_t s_IndexTime = 0;
+                        uint64_t s_IndexSize = 0;
+                        const std::wstring s_IndexPath = s_SlotDir + L"\\index.save";
+                        if (GetFileAttributesExW(s_IndexPath.c_str(), GetFileExInfoStandard, &s_IndexInfo)) {
+                            s_IndexTime = FileTimeToUnixMs(s_IndexInfo.ftLastWriteTime);
+                            ULARGE_INTEGER s_ISize{};
+                            s_ISize.LowPart = s_IndexInfo.nFileSizeLow;
+                            s_ISize.HighPart = s_IndexInfo.nFileSizeHigh;
+                            s_IndexSize = s_ISize.QuadPart;
+                        }
+                        ULARGE_INTEGER s_DSize{};
+                        s_DSize.LowPart = s_DataInfo.nFileSizeLow;
+                        s_DSize.HighPart = s_DataInfo.nFileSizeHigh;
+                        SaveEntry s_Entry;
+                        s_Entry.m_ModifiedMs = (std::max)(FileTimeToUnixMs(s_DataInfo.ftLastWriteTime), s_IndexTime);
+                        s_Entry.m_DataBytes = s_DSize.QuadPart;
+                        s_Entry.m_IndexBytes = s_IndexSize;
+                        s_Entry.m_Slot = WideToUtf8(s_Slot);
+                        s_Entry.m_Kind = s_Kind;
+                        s_Entry.m_Path = WideToUtf8(s_SlotDir);
+                        s_Entry.m_SteamUser = WideToUtf8(s_User);
+                        s_Saves.push_back(std::move(s_Entry));
+                        s_FoundHere = true;
+                    } while (FindNextFileW(s_SlotFind, &s_SlotData));
+                    FindClose(s_SlotFind);
+                } while (FindNextFileW(s_UserFind, &s_UserData));
+                FindClose(s_UserFind);
+            }
+            if (s_FoundHere) {
+                s_UsedRoot = WideToUtf8(s_Root);
+                break;
+            }
+        }
+        std::sort(s_Saves.begin(), s_Saves.end(), [](const SaveEntry& p_A, const SaveEntry& p_B) {
+            return p_A.m_ModifiedMs > p_B.m_ModifiedMs;
+        });
+        nlohmann::json s_List = nlohmann::json::array();
+        for (size_t i = 0; i < s_Saves.size() && i < 40; ++i) {
+            const SaveEntry& s_Entry = s_Saves[i];
+            s_List.push_back({
+                { "slot", s_Entry.m_Slot },
+                { "kind", s_Entry.m_Kind },
+                { "steam_user", s_Entry.m_SteamUser },
+                { "modified_unix_ms", s_Entry.m_ModifiedMs },
+                { "data_bytes", s_Entry.m_DataBytes },
+                { "index_bytes", s_Entry.m_IndexBytes },
+                { "path", s_Entry.m_Path },
+                { "newest", i == 0 }
+            });
+        }
+        return {
+            { "found", !s_List.empty() },
+            { "userdata_root", s_UsedRoot },
+            { "slots", std::move(s_List) },
+            { "note", "Save files are listed newest first from Steam userdata/1659040/remote (AutoSave*/QuickSave*). Metadata inside the save is engine-encrypted, so slot name + modification time + size are the reliable identity; the newest autosave may be from an older attempt/checkpoint." }
+        };
+    }
+
+    nlohmann::json ToolGetState(const nlohmann::json& p_Args) {
         nlohmann::json s_Result = {
             { "mod", { { "name", "HitmanMCP" }, { "version", c_ModVersion } } }
         };
@@ -738,6 +955,31 @@ namespace {
         }
         else {
             s_Result["time"] = nullptr;
+        }
+
+        // Menu / pause context: the game's pause flag + scene/loading stage. While a pause
+        // menu, tutorial popup or loading screen is open the game is paused/not in gameplay
+        // and gameplay keys do nothing; dismiss popups with Enter and menus with Esc.
+        nlohmann::json s_Menu = {
+            { "paused", Globals::GameTimeManager ? Globals::GameTimeManager->m_bPaused : false },
+            { "in_gameplay", s_Scene.value("in_gameplay", false) },
+            { "stage_name", s_Scene.value("stage_name", "") },
+            { "open_overlay_guess", !s_Scene.value("in_gameplay", false) && s_Scene.value("loaded", false) ? "loading/menu" :
+                (Globals::GameTimeManager && Globals::GameTimeManager->m_bPaused ? "paused_popup_or_menu" : "none") },
+            { "note", "open_overlay_guess is derived from the pause flag and loading stage (paused_popup_or_menu usually means a pause menu/tutorial popup is open: press Enter to dismiss popups, Esc for menus; a screenshot confirms)." }
+        };
+        s_Result["menu"] = std::move(s_Menu);
+        s_Result["playstyle"] = ExtraTools::GetPlaystyle();
+        {
+            const GameplayTools::MissionAttemptInfo s_Attempt = GameplayTools::GetMissionAttemptInfo();
+            s_Result["attempt"] = {
+                { "attempt_id", s_Attempt.m_AttemptId },
+                { "ledger_reset_reason", s_Attempt.m_ResetReason }
+            };
+        }
+
+        if (GetBool(p_Args, "include_saves", false, false)) {
+            s_Result["saves"] = ListSaveSlotsJson();
         }
 
         return s_Result;
@@ -1067,10 +1309,12 @@ namespace GameTools {
         static const nlohmann::json s_Tools = nlohmann::json::parse(R"JSON([
             {
                 "name": "get_state",
-                "description": "Get a high-level snapshot of the game: whether the engine is initialized, which scene assembly is loaded, the loading stage, whether gameplay is active, whether a local player exists, actor count, and time scale/pause state. Use this first to find out if it is safe to call other tools.",
+                "description": "Get a high-level snapshot of the game: whether the engine is initialized, which scene assembly is loaded, the loading stage, whether gameplay is active, whether a local player exists, actor count, time scale/pause state, and a menu object (paused/in_gameplay/stage_name + reflected ZGameUIManagerEntity properties when available - use it to tell whether a pause menu/popup is open). Pass include_saves=true to also list the local AutoSave*/QuickSave* slots newest-first with modification time and size (helps avoid loading an older autosave from a previous attempt).",
                 "inputSchema": {
                     "type": "object",
-                    "properties": {},
+                    "properties": {
+                        "include_saves": { "type": "boolean", "description": "Include the local save slot list (AutoSave*/QuickSave*, newest first with timestamps). Default false." }
+                    },
                     "additionalProperties": false
                 }
             },

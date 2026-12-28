@@ -32,6 +32,22 @@ namespace NativeState {
         std::string m_Reason;
     };
 
+    // The game's own Silent Assassin eligibility indicator (ZHUDSilentAssassinOptionController,
+    // the HUD crossed-pistols tracker). `m_Eligible` is its live boolean that turns the HUD
+    // indicator on/off; the raw component booleans are exposed for diagnostics.
+    struct SilentAssassinInfo {
+        bool m_Available = false;
+        bool m_Eligible = false;          // object+0x58: the live SA indicator state
+        bool m_RecordingDestroyed = false; // object+0x40
+        bool m_KilledTargetsSignal = false; // object+0x41
+        bool m_ViolationFlag = false;     // object+0x42 (set after a violation, e.g. non-target kill)
+        bool m_ModeOk = false;            // object+0x43
+        int m_RawFlags = 0;
+    };
+
+    SilentAssassinInfo GetSilentAssassinStatus();
+    nlohmann::json GetSilentAssassinJson();
+
     // Exact HUD status line (background-scanned native object, cached; never blocks
     // the game thread while scanning). Returns m_Available=false while the scan is
     // still running or when the object is not present.
