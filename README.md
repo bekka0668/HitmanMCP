@@ -8,6 +8,7 @@ It lets an AI agent observe and play the local single-player game: input injecti
 
 ---
 [Astra 6.3 beating freeroam training with silent assasin](https://youtu.be/kxa-nXvR2ag)
+
 [showcase footage](https://www.youtube.com/watch?v=JcLBjqyvldw)
 
 also avaible on [nexus mods](https://www.nexusmods.com/hitman3/mods/1768)
