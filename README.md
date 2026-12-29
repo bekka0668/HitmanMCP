@@ -7,6 +7,7 @@ It lets an AI agent observe and play the local single-player game: input injecti
 > **Offline / single-player only.** The server binds to `127.0.0.1`. Do not use it to cheat on official online servers.
 
 ---
+[Astra 6.3 beating freeroam training with silent assasin](https://youtu.be/kxa-nXvR2ag)
 [showcase footage](https://www.youtube.com/watch?v=JcLBjqyvldw)
 
 also avaible on [nexus mods](https://www.nexusmods.com/hitman3/mods/1768)
